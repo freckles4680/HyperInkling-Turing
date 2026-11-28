@@ -175,6 +175,10 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
     (`scripts/setup-vllm.sh` stops if a force-push removed it). #69165 hit a sampler-warmup
     OOM at `max_num_seqs` 256: keep the wizard's cap.
 
+- **DFlash2 follow-ups** (NOTES "DFlash2"): retune the verify lengths for it (a fixed 7 beat
+  2,4,7 on code and structured output); INT8 draft linears on the `mma.sync` W8 path to win
+  back about half of the ~25k tokens of KV its fp16 weights cost; then decide the default.
+
 ## To consider
 
 56. **A server-side brake on reasoning loops** [NS]: vLLM has `repetition_detection` (per

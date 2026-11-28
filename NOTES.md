@@ -201,6 +201,34 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   (`include/basalt/spec/draft_policy.hpp`); vLLM's `enable_adaptive_verification` is the
   same idea.
 
+## DFlash2 (optional drafter, `SPEC=dflash2`)
+
+- **`incoai/Inkling-2-Mini-DFlash2`** (a separate 1 GB download into
+  `models/Inkling-2-Mini-DFlash2`, `DFLASH2_MODEL`): 5 layers with a 2048-token window, 16
+  candidates per position and a selector that walks them. Ported from Pento95/HyperInkling
+  0.1.6 (the Inkling2 DFlash2 speculator, `BlockDraftImpl`, `claim_candidates`); its NOTES
+  have the three fixes to vLLM's generic path.
+- **On Turing the drafter's stream does not fit fp16.** The bf16 draft's residual stream and
+  the second halves of its grouped convs reach 5-7e4 in the last layer (fp16 stops at 65504):
+  as a plain fp16 cast 80% of the draft steps had NaN rows and acceptance was ~2 tokens a
+  step, with no error anywhere. `_widen_residual` (`speculator.py`) keeps the stream and those
+  conv outputs in fp32 up to the next RMSNorm, whose output is of unit scale and goes back to
+  fp16 (`tests/test_dflash2_fp16.py`). The kernels were never the problem (a torch reference
+  attention and an fp16 head gave the same acceptance): to find a silent draft fault, run with
+  `EXTRA_ARGS='--compilation-config {"mode":0,"cudagraph_mode":"NONE"}'` and hook the layers.
+- **The draft layers are built on the KV-write-only backend** (`qwen3_dflash.DRAFT_ATTN_BACKEND`):
+  vLLM selects the Triton backend on Turing, which refuses the fp8 cache; and `BlockDraftImpl`
+  reads the activations' queries (`supports_quant_query_input` off), or `Attention` casts them
+  to fp8, which Triton cannot compile for sm75. Draft linears stay fp16 on cuBLAS
+  (`HYPERINKLING_DRAFT_W4=0`: Triton has no tensor-core MMA here).
+- **Measured** (2080 Ti, `bench/spec_bench.py` at temperature 0, DSpark -> DFlash2): chat 82 ->
+  116 tok/s, code 124 -> 135, structured 169 -> 193, prose 80 -> 103, 6 requests 169 -> 215
+  aggregate (2.53 -> 3.45 tokens a step). `context_bench.sh`, one request: 8k 103 -> 127 tok/s,
+  87k 108 -> 116. It costs KV: 84.5k tokens against 109.9k at 8 slots, 110k against 136k at
+  one (the fp16 drafter is ~0.75 GB), which is why DSpark stays the default.
+- **Not retuned**: `HYPERINKLING_SPEC_ADAPTIVE=2,4,7` was chosen for DSpark; a fixed 7 was
+  faster on code, structured output and quoting (208 against 193 tok/s on JSON).
+
 ## Gotchas met
 
 - **Padding rows broke the sconv tile skip** (upstream code): above 256 tokens `_sconv_kernel`

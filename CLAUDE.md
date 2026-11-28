@@ -56,6 +56,10 @@ Key mechanisms of the port (spread across several files):
   Online verify length (`HYPERINKLING_SPEC_ADAPTIVE`, default 2,4,7):
   `vllm/v1/spec_decode/dynamic/adaptive_k.py`. Context lookup drafts (`HYPERINKLING_LOOKUP`,
   default on): `ops/lookup.py`.
+- DFlash2 drafter (`SPEC=dflash2`, `models/Inkling-2-Mini-DFlash2`; DSpark stays the default,
+  it fits ~25k more tokens): `Inkling2DFlash2Speculator` (`speculator.py`), attention through
+  `BlockDraftImpl` (`dspark.py`). On the fp16 path its residual stream runs in fp32
+  (`_widen_residual`): it passes fp16's range, and in fp16 the drafts turn to NaN silently.
 - Images over the profiled page are scaled down in `processing.py` (`fit_to_budget`);
   `HYPERINKLING_VISION_HOST=1` streams the vision tower from host RAM per layer (`model.py`).
 - Turing (sm75, a 22 GB 2080 Ti): fp16 activations (`ops.use_fp16`, `ops.act_dtype`;

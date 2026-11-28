@@ -59,13 +59,21 @@ SERVED_ALIASES=${SERVED_ALIASES:-local}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 MAX_SEQS=${MAX_SEQS:-8}
-# Speculative decoding with the bundled DSpark drafter (on unless SPEC=off). The
-# block drafter always drafts 7 tokens; SPEC_K says how many of them the target
+# Speculative decoding: dspark (the checkpoint's own drafter, on unless SPEC=off),
+# dflash2 (the incoai/Inkling-2-Mini-DFlash2 drafter, in DFLASH2_MODEL: a 2048-token
+# window where DSpark's global layer sees the whole context) or off. Both block
+# drafters always draft 7 tokens; SPEC_K says how many of them the target
 # verifies, by batch size: [first, last, k] ranges. k=4 for
 # 1-2 requests, k=3 from 3 (bench/dspark_k_sweep.sh; a verify step touches ~6x the
 # experts of a plain step, so long windows only pay on predictable text).
 SPEC=${SPEC:-dspark}
 SPEC_K=${SPEC_K:-[[1,2,4],[3,8,3]]}
+DFLASH2_MODEL=${DFLASH2_MODEL:-$REPO/models/Inkling-2-Mini-DFlash2}
+if [ "$SPEC" = dflash2 ] && [ ! -f "$DFLASH2_MODEL/model.safetensors" ]; then
+	echo "[start] SPEC=dflash2 needs the drafter: hf download incoai/Inkling-2-Mini-DFlash2" \
+		"--local-dir $DFLASH2_MODEL (or SPEC=dspark)" >&2
+	exit 1
+fi
 # Drafts sampled from the draft distribution (as the reference) rather than
 # greedy: at temperature 0.2-0.5 +15-20% on structured output.
 SPEC_DRAFT=${SPEC_DRAFT:-probabilistic}
@@ -190,8 +198,9 @@ if [ -z "${GRAPH_SIZES:-}" ]; then
 fi
 case "$SPEC" in
 dspark) args+=(--speculative-config "{\"method\":\"dspark\",\"num_speculative_tokens\":7,\"num_speculative_tokens_per_batch_size\":$SPEC_K,\"draft_sample_method\":\"$SPEC_DRAFT\"$SPEC_OPTS}") ;;
+dflash2) args+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DFLASH2_MODEL\",\"num_speculative_tokens\":7,\"num_speculative_tokens_per_batch_size\":$SPEC_K,\"draft_sample_method\":\"$SPEC_DRAFT\"$SPEC_OPTS}") ;;
 off) ;;
-*) echo "[start] SPEC must be dspark or off, not '$SPEC'" >&2; exit 1 ;;
+*) echo "[start] SPEC must be dspark, dflash2 or off, not '$SPEC'" >&2; exit 1 ;;
 esac
 
 # PROFILE=<name>: run under Nsight Systems. Nothing is recorded until
@@ -213,7 +222,7 @@ echo "Context $([ "$MAX_LEN" = auto ] && echo "auto (what the GPU holds)" || ech
 echo "KV $KV_DTYPE, prefix cache on, CPU tier ${KV_OFFLOAD_GB} GiB"
 if [ -n "$HYPERINKLING_SPEC_ADAPTIVE" ]; then verify="adaptive over $HYPERINKLING_SPEC_ADAPTIVE"
 else verify="by batch size $SPEC_K"; fi
-echo "Speculation: $SPEC$([ "$SPEC" = dspark ] && echo ", $SPEC_DRAFT drafts, verify k $verify, context lookup $HYPERINKLING_LOOKUP")"
+echo "Speculation: $SPEC$([ "$SPEC" != off ] && echo ", $SPEC_DRAFT drafts, verify k $verify, context lookup $HYPERINKLING_LOOKUP")"
 echo "INT8: attention=$HYPERINKLING_ATTN_W8 head=$HYPERINKLING_HEAD_W8" \
 	"embed=$HYPERINKLING_EMBED_W8 (host RAM: $HYPERINKLING_EMBED_UVA)"
 [ "$GPU_CC" = 7.5 ] && echo "Turing: fp16, tensor-core attention ${HYPERINKLING_SM75_LIB:-not built (scripts/build-sm75-kernels.sh)}"
