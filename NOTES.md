@@ -74,6 +74,16 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   run-to-run noise). One row: a tie on the large matrices, so they keep the GEMV there.
   A block is 4-8 warps splitting K over one 16-channel tile, summed in warp order (outputs
   repeat bit for bit).
+- **Turing, sliding-window decode on a register kernel** (`rel_decode_kernel` in
+  `kernels/sm75/rel_attention.cu`): a local layer's decode launch moves ~2 MB but took
+  ~77 us on Triton (5 tokens, 1024-key window) and as long on the phased wmma kernel (~10
+  phases an iteration through shared memory, Q and the relative logits read element by
+  element); the draft's 8-token block 420 us. One-warp blocks keep Q, S, P and O in
+  registers: m16n8k8 with a dim permutation on both operands (16-byte loads), S's
+  accumulators reused as P's A fragments, the output columns mapped so that a lane holds 32
+  contiguous dims (16-byte stores: 4-byte ones 512 bytes apart took half the launch).
+  17 us and 18 us; decode at 90k 39.4 -> 36.0 ms a step. 17 splits (two 32-key iterations
+  each) against 34: 1 us slower, half the partials for the combine.
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the

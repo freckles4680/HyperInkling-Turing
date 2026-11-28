@@ -1,4 +1,4 @@
-From f190356dc811c8026892caf73ef60edd5b607193 Mon Sep 17 00:00:00 2001
+From aa20b6384297e3f2c138f56928a690cd50613dae Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -134,6 +134,13 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   differs from _w8_gemv_kernel); one row only below 4096 outputs; gemv3_sm75's
   three-input q/k/v too. HYPERINKLING_SM75_W8_TC=0 keeps the Triton GEMV. At 5-8
   rows on a 2080 Ti: qkvr 69 -> 41 us, wo 37 -> 18, LM head 1630 -> 840.
+- Sliding-window decode partials on sm75 (the local layers and the DSpark draft's
+  windowed block attention) on rel_decode_kernel of the same library
+  (rel_attention_sm75(registers=True)): one-warp blocks of 16 rows keeping Q, S, P
+  and O in registers on mma.sync m16n8k8, online softmax across 32-key iterations;
+  local layers get cdiv(window - 1 + tokens, 64) + 1 splits.
+  HYPERINKLING_SM75_REG_DECODE=0 keeps the Triton kernel. 2080 Ti: 5 tokens over a
+  1024-key window 77 -> 17 us a launch, the draft's 8 tokens 420 -> 18.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -151,8 +158,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/moe.py            | 110 ++++-
  vllm/models/inkling2/nvidia/ops/__init__.py   |  72 +++
  vllm/models/inkling2/nvidia/ops/activation.py |  17 +-
- vllm/models/inkling2/nvidia/ops/attention.py  |  50 +-
- .../inkling2/nvidia/ops/attention_sm75.py     | 322 +++++++++++++
+ vllm/models/inkling2/nvidia/ops/attention.py  |  62 ++-
+ .../inkling2/nvidia/ops/attention_sm75.py     | 378 +++++++++++++++
  .../inkling2/nvidia/ops/attention_sm90.py     |  37 +-
  vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++
  vllm/models/inkling2/nvidia/ops/conv_mix.py   |   2 +-
@@ -181,7 +188,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/engine/core.py                        |  84 ++++
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
- 44 files changed, 3114 insertions(+), 193 deletions(-)
+ 44 files changed, 3182 insertions(+), 193 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
@@ -1754,7 +1761,7 @@ index 9c78f1fa49..c8f8ad1928 100644
  
  @triton.jit
 diff --git a/vllm/models/inkling2/nvidia/ops/attention.py b/vllm/models/inkling2/nvidia/ops/attention.py
-index c8bc213285..640502e870 100644
+index c8bc213285..2552647f95 100644
 --- a/vllm/models/inkling2/nvidia/ops/attention.py
 +++ b/vllm/models/inkling2/nvidia/ops/attention.py
 @@ -20,8 +20,9 @@ from vllm.triton_utils import gl, gluon, tl, tldevice, triton
@@ -1777,8 +1784,15 @@ index c8bc213285..640502e870 100644
      not the KV lengths, so it holds for every replay of a CUDA graph.
      """
      if max_query_len > _VERIFY_BLOCK_M // (num_heads // num_kv_heads):
-@@ -401,7 +402,16 @@ def plan_decode_attention(
+@@ -399,9 +400,23 @@ def plan_decode_attention(
+     num_sms = num_compute_units()
+     if is_local:
          if work <= (16 if max_query_len <= 2 else 8):
++            if attention_sm75.register_decode_on(num_heads, num_kv_heads):
++                # HyperInkling, Turing: `rel_decode_kernel`, two 32-key iterations a
++                # split (5 tokens on a 2080 Ti: 16.7 us a launch; 9 splits 25.1 us, 34
++                # splits 15.5 us but twice the partials to merge).
++                return triton.cdiv(rel_extent - 1 + max_query_len, 64) + 1
              return triton.cdiv(rel_extent - 1, _FA4_BLOCK_N) + 1
          return 5 if work <= 16 else 3 if work <= 32 else 2 if work <= 64 else 1
 -    return max(num_sms // work, min(num_sms // 8, 6 * num_sms // work))
@@ -1795,13 +1809,25 @@ index c8bc213285..640502e870 100644
  
  
  _EX2_ASM = tl.constexpr("ex2.approx.ftz.f32 $0, $1;")
-@@ -1251,6 +1261,38 @@ def _decode_attention(
+@@ -1228,6 +1243,11 @@ def _decode_attention(
+     o_part = q.new_empty(
+         (0 if fuse_gate else num_splits, *q.shape), dtype=torch.float32
+     )
++    # HyperInkling, Turing: sliding-window layers (and the draft's) on the register
++    # kernel; the full layers on the phased one.
++    registers = window != 0 and attention_sm75.register_decode_takes(
++        q, key_cache, value_cache
++    )
+     lse_part = q.new_empty(
+         (0 if fuse_gate else num_splits, num_tokens, num_heads), dtype=torch.float32
+     )
+@@ -1251,6 +1271,40 @@ def _decode_attention(
              num_splits,
              draft,
          )
 +    elif (
 +        not fuse_gate
-+        and window == 0
++        and (window == 0 or registers)
 +        and attention_sm75.supports(
 +            q,
 +            e4m3_arg(key_cache),
@@ -1812,9 +1838,10 @@ index c8bc213285..640502e870 100644
 +            partial=True,
 +        )
 +    ):
-+        # HyperInkling, Turing: the full layers' split partials on the fp16 tensor
-+        # cores. The local layers (40 short launches a step) stay on the Triton
-+        # kernel: the same time on both (~145 us for 9 splits, 2080 Ti).
++        # HyperInkling, Turing: split partials on the fp16 tensor cores. The local
++        # layers' short launches (40 a step) take `rel_decode_kernel`, which keeps
++        # everything in registers: 5 tokens 77 -> 17 us a launch, the draft's 8
++        # 420 -> 18 (2080 Ti); the phased kernel took as long as Triton there.
 +        attention_sm75.rel_attention_sm75(
 +            q,
 +            e4m3_arg(key_cache),
@@ -1830,11 +1857,12 @@ index c8bc213285..640502e870 100644
 +            window=window,
 +            num_splits=num_splits,
 +            mode=attention_sm75.MODE_PARTIAL,
++            registers=registers,
 +        )
      else:
          rel_attention(
              q,
-@@ -1378,5 +1420,5 @@ def _launch_rel_verify(
+@@ -1378,5 +1432,5 @@ def _launch_rel_verify(
          DRAFT=draft,
          WINDOW=window,
          num_warps=4,
@@ -1843,10 +1871,10 @@ index c8bc213285..640502e870 100644
      )
 diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm75.py b/vllm/models/inkling2/nvidia/ops/attention_sm75.py
 new file mode 100644
-index 0000000000..f3f6b5470a
+index 0000000000..2a036d476b
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/attention_sm75.py
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,378 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HyperInkling, Turing (sm75): relative-bias paged attention on the fp16
@@ -1934,7 +1962,47 @@ index 0000000000..f3f6b5470a
 +        ctypes.c_int,
 +        ctypes.c_void_p,
 +    ]
++    if hasattr(lib, "hi_sm75_rel_decode_abi") and lib.hi_sm75_rel_decode_abi() == 1:
++        lib.hi_sm75_rel_decode.restype = ctypes.c_int
++        lib.hi_sm75_rel_decode.argtypes = [
++            ctypes.POINTER(_Args),
++            ctypes.c_int,
++            ctypes.c_int,
++            ctypes.c_void_p,
++        ]
 +    return lib
++
++
++def has_register_decode(lib: ctypes.CDLL | None = None) -> bool:
++    """Whether the library has `rel_decode_kernel` (decode partials in registers)."""
++    lib = lib or _library()
++    return lib is not None and hasattr(lib, "hi_sm75_rel_decode_abi")
++
++
++@functools.cache
++def register_decode_on(num_heads: int, num_kv_heads: int) -> bool:
++    """Whether sliding-window decode partials run on `rel_decode_kernel`
++    (HYPERINKLING_SM75_REG_DECODE=0: the Triton kernel, to compare)."""
++    return (
++        os.environ.get("HYPERINKLING_SM75_REG_DECODE") != "0"
++        and has_register_decode()
++        and takes_heads(num_heads, num_kv_heads)
++    )
++
++
++def register_decode_takes(
++    q: torch.Tensor, key_cache: torch.Tensor, value_cache: torch.Tensor
++) -> bool:
++    """`register_decode_on` and the kernel's 16-byte aligned rows."""
++    return (
++        register_decode_on(q.shape[1], key_cache.shape[2])
++        and q.data_ptr() % 16 == 0
++        and q.stride(0) % 8 == 0
++        and q.stride(1) == q.shape[2]
++        and key_cache.data_ptr() % 16 == 0
++        and value_cache.data_ptr() % 16 == 0
++        and all(stride % 16 == 0 for stride in key_cache.stride()[:3])
++    )
 +
 +
 +@functools.cache
@@ -2076,6 +2144,7 @@ index 0000000000..f3f6b5470a
 +    mode: int,
 +    lib: ctypes.CDLL | None = None,
 +    warps: int | None = None,
++    registers: bool = False,
 +) -> None:
 +    """`ops.attention_sm90.rel_attention` in MODE_PARTIAL (fp32 `out`
 +    `(S, T, H, D)` and log2 `lse` `(S, T, H)` partials) or MODE_OUT_LSE (fp32
@@ -2083,7 +2152,9 @@ index 0000000000..f3f6b5470a
 +    None is the DSpark draft, `window` 0 a full layer. A block holds the whole
 +    tokens of 16, 32 or 64 rows (tokens x heads per KV head): the fewest warps
 +    that take a request's tokens (decode), `prefill_warps` for prefill. `lib`
-+    and `warps` are for tests (a CPU build of the kernel takes CPU tensors)."""
++    and `warps` are for tests (a CPU build of the kernel takes CPU tensors).
++    `registers`: MODE_PARTIAL on `rel_decode_kernel` (one-warp blocks of 16
++    rows that keep Q, S, P and O in registers; 16-byte aligned rows)."""
 +    lib = lib or _library()
 +    assert lib is not None
 +    num_tokens, num_heads, head_dim = q.shape
@@ -2159,6 +2230,19 @@ index 0000000000..f3f6b5470a
 +        mode=mode,
 +    )
 +    stream = torch.cuda.current_stream(q.device).cuda_stream if q.is_cuda else 0
++    if registers:
++        assert mode == MODE_PARTIAL and q.data_ptr() % 16 == 0 and q.stride(0) % 8 == 0
++        assert key_cache.data_ptr() % 16 == 0 and value_cache.data_ptr() % 16 == 0
++        assert all(stride % 16 == 0 for stride in key_cache.stride()[:3])
++        error = lib.hi_sm75_rel_decode(
++            ctypes.byref(args),
++            cache_seqlens.shape[0],
++            -(-max_query_len // (ROWS // group)),
++            ctypes.c_void_p(stream),
++        )
++        if error:
++            raise RuntimeError(f"hi_sm75_rel_decode: CUDA error {error}")
++        return
 +    error = lib.hi_sm75_rel_attention(
 +        ctypes.byref(args),
 +        cache_seqlens.shape[0],

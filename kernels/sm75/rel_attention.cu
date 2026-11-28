@@ -570,6 +570,175 @@ static int launch(const Args& a, dim3 grid, cudaStream_t stream) {
   rel_attention_kernel<NW><<<grid, NW * 32, sizeof(Shared<NW>), stream>>>(a);
   return (int)cudaGetLastError();
 }
+
+// ---- Decode partials in registers (MODE_PARTIAL, a warp's 16 rows) ----------------------
+// The phased kernel above exchanges everything through shared memory between ~10
+// synchronized phases an iteration and reads Q and the relative logits element by
+// element: a sliding-window layer's decode launch (one 32-key iteration a block) took
+// ~50-70 us for ~2 MB of KV. Here a one-warp block keeps it all in registers, on
+// mma.sync m16n8k8 (f16 inputs, f32 accumulators):
+// - S = Q K^T: A = Q (16 rows x 8 dims), B = K^T (8 dims x 8 keys). Lane (g, t) (g = lane
+//   / 4, t = lane % 4) reads dims [32t, 32t + 32) of rows g and g + 8 and of key g of each
+//   8-key tile, and step kk uses its pair kk: a permutation of the dims applied to both
+//   operands, so every load is 16 contiguous bytes.
+// - The softmax runs on S's accumulators (rows g and g + 8, the quad's lanes sharing a
+//   row), online over the iterations (running max and sum per row, O rescaled in
+//   registers); probabilities rounded to fp16 as in the phased kernel, sums in fp32.
+// - O += P V: the accumulators of S are the A fragments of P (keys as k). B = V (8 keys x 8
+//   output columns): output column n of dim tile j is dim 16n + j, so lane (g, t) reads
+//   dims [16g, 16g + 16) of keys 2t and 2t + 1 of each 8-key step (16 bytes a key).
+// Same Args, partials and LSE (log2) as rel_attention_kernel's MODE_PARTIAL.
+static DEV void mma_16x8x8(float* c, uint32_t a0, uint32_t a1, uint32_t b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+      "{%0,%1,%2,%3};"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a0), "r"(a1), "r"(b));
+}
+
+static DEV uint32_t pack_half2(float lo, float hi) {
+  return (uint32_t)float_to_half_bits(lo) | ((uint32_t)float_to_half_bits(hi) << 16);
+}
+
+static DEV const uint8_t* kv_row(const Args& a, const Block& b, const uint8_t* base, int32_t key) {
+  int32_t page = a.block_table[(int64_t)b.req * a.stride_bt + (key >> a.page_shift)];
+  return base + (int64_t)page * a.stride_kv_blk + (int64_t)(key & (a.page - 1)) * a.stride_kv_slot +
+         (int64_t)b.kv_head * a.stride_kv_h;
+}
+
+__global__ void __launch_bounds__(32) rel_decode_kernel(const Args a) {
+  const int lane = threadIdx.x, g = lane >> 2, t = lane & 3;
+  Block b;
+  if (!block_init(a, 1, blockIdx.x, blockIdx.y, blockIdx.z, b)) return;
+  const Row rows[2] = {row_of(a, b, 0, g), row_of(a, b, 0, g + 8)};
+  // Q: dims [32t, 32t + 32) of rows g and g + 8, as 16 fp16 pairs each.
+  uint32_t q[2][16];
+  for (int h = 0; h < 2; h++) {
+    const uint4* src = (const uint4*)(a.q + rows[h].token * a.stride_q_t + (int64_t)rows[h].head * D + 32 * t);
+    for (int i = 0; i < 4; i++) {
+      uint4 v = rows[h].valid ? src[i] : make_uint4(0, 0, 0, 0);
+      q[h][4 * i] = v.x, q[h][4 * i + 1] = v.y, q[h][4 * i + 2] = v.z, q[h][4 * i + 3] = v.w;
+    }
+  }
+  int32_t pos[2];
+  const uint16_t* rel_row[2];
+  const int32_t e_pad = a.extent + 256;
+  for (int h = 0; h < 2; h++) {
+    pos[h] = a.draft ? b.seqlen_k - 1 : b.past + rows[h].tok;
+    // Sheared layout of attention_prologue (decode: one 128-row query tile).
+    int32_t tile_end = (rows[h].tok / 128 + 1) * 128;
+    if (tile_end > b.q_len) tile_end = b.q_len;
+    int32_t rel_base = (b.past + tile_end + 127) / 128 * 128 - e_pad;
+    rel_row[h] = a.rel + rows[h].token * a.stride_rel_t + (int64_t)rows[h].head * e_pad - rel_base;
+  }
+  float o[16][4];
+  for (int j = 0; j < 16; j++) o[j][0] = o[j][1] = o[j][2] = o[j][3] = 0.0f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+
+  for (int it = 0; it < b.num_iters; it++) {
+    const int32_t n0 = (b.n_lo + b.split + it * a.num_splits) * BN;
+    // Every load of the iteration first: K for key g of each 8-key tile, V for keys 2t and
+    // 2t + 1 of each 8-key step, the relative logits of this lane's 16 (row, key) pairs.
+    uint4 kr[4][2], vr[4][2];
+    for (int j = 0; j < 4; j++) {
+      const int32_t key = n0 + 8 * j + g;
+      kr[j][0] = kr[j][1] = make_uint4(0, 0, 0, 0);
+      if (key < b.seqlen_k) {
+        const uint4* src = (const uint4*)(kv_row(a, b, a.k, key) + 32 * t);
+        kr[j][0] = src[0], kr[j][1] = src[1];
+      }
+      for (int i = 0; i < 2; i++) {
+        const int32_t vkey = n0 + 8 * j + 2 * t + i;
+        vr[j][i] = vkey < b.seqlen_k ? *(const uint4*)(kv_row(a, b, a.v, vkey) + 16 * g)
+                                     : make_uint4(0, 0, 0, 0);
+      }
+    }
+    float bias[2][4][2];
+    bool vis[2][4][2];
+    for (int h = 0; h < 2; h++)
+      for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 2; i++) {
+          const int32_t key = n0 + 8 * j + 2 * t + i, dist = pos[h] - key;
+          bool visible = dist >= 0 && key < b.seqlen_k && (a.window <= 0 || dist < a.window);
+          vis[h][j][i] = visible;
+          bias[h][j][i] = !a.draft && visible && dist < a.extent && rows[h].valid
+                              ? half_bits_to_float(rel_row[h][key]) * LOG2E
+                              : 0.0f;
+        }
+    // S = Q K^T.
+    float s[4][4];
+    for (int j = 0; j < 4; j++) {
+      s[j][0] = s[j][1] = s[j][2] = s[j][3] = 0.0f;
+      const uint32_t kw[8] = {kr[j][0].x, kr[j][0].y, kr[j][0].z, kr[j][0].w,
+                              kr[j][1].x, kr[j][1].y, kr[j][1].z, kr[j][1].w};
+      for (int kk = 0; kk < 16; kk++) {
+        const uint32_t pair = (kk & 1) ? kw[kk >> 1] >> 16 : kw[kk >> 1] & 0xFFFFu;
+        mma_16x8x8(s[j], q[0][kk], q[1][kk], decode2(pair));
+      }
+    }
+    // Logits (log2 units), the block's max per row, probabilities.
+    float mx[2] = {-INFINITY, -INFINITY};
+    for (int j = 0; j < 4; j++)
+      for (int e = 0; e < 4; e++) {
+        const int h = e >> 1, i = e & 1;
+        s[j][e] = vis[h][j][i] ? s[j][e] * b.qk_scale + bias[h][j][i] : -INFINITY;
+        mx[h] = fmaxf(mx[h], s[j][e]);
+      }
+    float alpha[2], ref[2];
+    for (int h = 0; h < 2; h++) {
+      mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xFFFFFFFFu, mx[h], 1));
+      mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xFFFFFFFFu, mx[h], 2));
+      const float m_new = fmaxf(m[h], mx[h]);
+      ref[h] = m_new == -INFINITY ? 0.0f : m_new;
+      alpha[h] = exp2f(m[h] - ref[h]);  // 0 before the row's first finite logit
+      m[h] = m_new;
+    }
+    uint32_t pa[4][2];
+    float sum[2] = {0.0f, 0.0f};
+    for (int j = 0; j < 4; j++) {
+      float p[4];
+      for (int e = 0; e < 4; e++) {
+        p[e] = exp2f(s[j][e] - ref[e >> 1]);
+        sum[e >> 1] += p[e];
+      }
+      pa[j][0] = pack_half2(p[0], p[1]);
+      pa[j][1] = pack_half2(p[2], p[3]);
+    }
+    for (int h = 0; h < 2; h++) {
+      sum[h] += __shfl_xor_sync(0xFFFFFFFFu, sum[h], 1);
+      sum[h] += __shfl_xor_sync(0xFFFFFFFFu, sum[h], 2);
+      l[h] = l[h] * alpha[h] + sum[h];
+    }
+    // O = O * alpha + P V.
+    for (int jd = 0; jd < 16; jd++) {
+      o[jd][0] *= alpha[0], o[jd][1] *= alpha[0], o[jd][2] *= alpha[1], o[jd][3] *= alpha[1];
+      const uint32_t sel = (jd & 3) | ((4 + (jd & 3)) << 4);
+      for (int j = 0; j < 4; j++) {
+        const uint32_t* va = (const uint32_t*)&vr[j][0];
+        const uint32_t* vb = (const uint32_t*)&vr[j][1];
+        const uint32_t two = __byte_perm(va[jd >> 2], vb[jd >> 2], sel);
+        mma_16x8x8(o[jd], pa[j][0], pa[j][1], decode2(two));
+      }
+    }
+  }
+  // Partials: out (S, T, H, D) holding O / l (times 2^8: V moved into fp16 as value * 2^-8),
+  // LSE (S, T, H) in log2 units. Column n of dim tile jd is dim 16n + jd, so a lane's
+  // columns 2t and 2t + 1 over the 16 tiles are dims [32t, 32t + 32) of its rows: stored
+  // 16 bytes at a time (4-byte stores 512 bytes apart took half of a local layer's launch).
+  for (int h = 0; h < 2; h++) {
+    if (!rows[h].valid) continue;
+    const int64_t part = ((int64_t)b.split * a.num_tokens + rows[h].token) * a.num_heads + rows[h].head;
+    const float inv = 256.0f / (l[h] == 0.0f ? 1.0f : l[h]);
+    float4* dst = (float4*)(a.out + part * D + 32 * t);
+    for (int i = 0; i < 4; i++) {
+      dst[i] = make_float4(o[4 * i][2 * h] * inv, o[4 * i + 1][2 * h] * inv,
+                           o[4 * i + 2][2 * h] * inv, o[4 * i + 3][2 * h] * inv);
+      dst[4 + i] = make_float4(o[4 * i][2 * h + 1] * inv, o[4 * i + 1][2 * h + 1] * inv,
+                               o[4 * i + 2][2 * h + 1] * inv, o[4 * i + 3][2 * h + 1] * inv);
+    }
+    if (t == 0) a.lse[part] = l[h] == 0.0f ? -INFINITY : m[h] + log2f(l[h]);
+  }
+}
 #endif
 
 extern "C" {
@@ -601,6 +770,16 @@ int hi_sm75_rel_attention(const Args* a, int num_reqs, int tiles, int warps, voi
 }
 #endif
 int hi_sm75_abi(void) { return 6; }
+#ifndef HOST_EMU
+// rel_decode_kernel: MODE_PARTIAL only, one-warp blocks of 16 rows (`tiles` along the tokens).
+int hi_sm75_rel_decode(const Args* a, int num_reqs, int tiles, void* stream) {
+  if (a->mode != MODE_PARTIAL || a->group > ROWS) return -1;
+  dim3 grid(tiles, a->num_kv_heads * a->num_splits, num_reqs);
+  rel_decode_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(*a);
+  return (int)cudaGetLastError();
+}
+int hi_sm75_rel_decode_abi(void) { return 1; }
+#endif
 #ifdef COUNT_RESCALES
 void hi_sm75_rescales(long* out) { out[0] = rescales; out[1] = iterations; }
 #endif

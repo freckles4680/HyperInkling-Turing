@@ -186,6 +186,30 @@ def test_device(heads, case):
 
 
 @pytest.mark.parametrize(
+    "heads,case", [(h, c) for h, c in HEADS if c[6] == PARTIAL], ids=str
+)
+def test_register_decode(heads, case):
+    """`rel_decode_kernel` (decode partials in registers) against Triton, and bit for bit
+    against itself."""
+    if not LIB.exists():
+        pytest.skip(f"{LIB} is not built (scripts/build-sm75-kernels.sh)")
+    lib = attention_sm75.load_library(str(LIB))
+    if not attention_sm75.has_register_decode(lib):
+        pytest.skip(f"{LIB} has no rel_decode_kernel: scripts/build-sm75-kernels.sh")
+    q_lens, seq_lens, splits, draft, extent, window, mode = case
+    x = _device(_inputs(1, q_lens, seq_lens, extent, heads))
+    want = _triton(x, splits, draft, window, mode)
+    run = lambda: _run(  # noqa: E731
+        attention_sm75.rel_attention_sm75, x, splits, draft, window, mode,
+        lib=lib, registers=True,
+    )  # fmt: skip
+    got = run()
+    _compare(want, got, mode)
+    again = run()
+    assert torch.equal(got[0], again[0]) and torch.equal(got[1], again[1])
+
+
+@pytest.mark.parametrize(
     "heads,case",
     [(24, case) for case in CASES[:CPU_CASES]] + HEADS[len(CASES) :: 3],
     ids=str,
