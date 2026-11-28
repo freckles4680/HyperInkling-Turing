@@ -1,4 +1,4 @@
-From 9c8f7c48df79d1f34d9903d67e001826c3687cfe Mon Sep 17 00:00:00 2001
+From 6306d9108c3fee73636c8a81739a4038bf36c5d3 Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -152,6 +152,9 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   ones (HYPERINKLING_SM75_PREFILL_SHAPE to measure others).
   HYPERINKLING_SM75_REG_PREFILL=0 keeps the phased kernel. 2080 Ti, a 2048-token
   chunk: full layer at 90k tokens 327 -> 67 ms, window layer 5.0 -> 1.2 ms.
+- The separate q/r prologue launch (_qr_rel_kernel, 2048+ tokens) on sm75 at one
+  token a program over 128 columns (_prologue_qr_tokens, _qr_block_e), the same
+  bits as 8 tokens over 256: 2080 Ti, 2048 tokens, 1490 -> 529 us a launch.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -185,7 +188,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 ++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/moe_sm90.py   |  13 +-
- vllm/models/inkling2/nvidia/ops/sconv.py      |   3 +-
+ vllm/models/inkling2/nvidia/ops/sconv.py      |  24 +-
  vllm/models/inkling2/nvidia/ops/vision.py     |  55 +-
  vllm/models/inkling2/nvidia/sconv.py          |   3 +-
  vllm/models/inkling2/nvidia/vision.py         |  46 +-
@@ -199,7 +202,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/engine/core.py                        |  84 +++
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
- 44 files changed, 3306 insertions(+), 193 deletions(-)
+ 44 files changed, 3323 insertions(+), 197 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
@@ -4325,9 +4328,18 @@ index 53417df4c3..2444bb1ba3 100644
          gate_up,
          weights,
 diff --git a/vllm/models/inkling2/nvidia/ops/sconv.py b/vllm/models/inkling2/nvidia/ops/sconv.py
-index 67a3607a3e..d2df98d288 100644
+index 67a3607a3e..6aeacb8433 100644
 --- a/vllm/models/inkling2/nvidia/ops/sconv.py
 +++ b/vllm/models/inkling2/nvidia/ops/sconv.py
+@@ -27,7 +27,7 @@ import torch
+ from vllm.models.inkling2.nvidia.ops.norm import qr_clip_rel_tokens, rsqrt
+ from vllm.triton_utils import tl, triton
+ 
+-from . import use_pdl
++from . import is_sm75, use_pdl
+ from .e4m3 import cast_store, e4m3_arg
+ from .pdl import gdc_launch_dependents, gdc_wait
+ 
 @@ -264,7 +264,8 @@ def _conv(
          + (safe_slot % N)[:, None] * stride_c_n
          + cache_col[None, :]
@@ -4338,6 +4350,46 @@ index 67a3607a3e..d2df98d288 100644
  
      tap_args = (
          x_ptr,
+@@ -829,8 +830,18 @@ def _prologue_block_t(num_tokens: int) -> int:
+ 
+ def _prologue_qr_tokens(num_tokens: int) -> int:
+     """Tokens per program of the separate q/r launch, or 0 to run q/r in the
+-    K/V conv launch."""
+-    return 8 if num_tokens >= _PROLOGUE_SPLIT_MIN_TOKENS else 0
++    K/V conv launch. HyperInkling, Turing: one token a program over 128 columns
++    (`_qr_block_e`): 2080 Ti, 2048 tokens, 529 us against 1490 with 8 tokens
++    over 256. The same bits: any tiling of the 4 warps' layout keeps each
++    value's summation order (other warp counts do not)."""
++    if num_tokens < _PROLOGUE_SPLIT_MIN_TOKENS:
++        return 0
++    return 1 if is_sm75() else 8
++
++
++def _qr_block_e(extent: int, block_e: int) -> int:
++    """Columns per program of the separate q/r launch (`_prologue_qr_tokens`)."""
++    return min(extent, 128) if is_sm75() else block_e
+ 
+ 
+ def attention_prologue(
+@@ -987,6 +998,9 @@ def attention_prologue(
+         launch_pdl=use_pdl(),
+     )
+     if qr_tokens:
++        qr_block_e = _qr_block_e(extent, block_e)
++        assert extent % qr_block_e == 0
++        qr_blocks = 1 + (extent + 256) // qr_block_e
+         _qr_rel_kernel[(triton.cdiv(num_tokens, qr_tokens), qr_blocks)](
+             q,
+             r,
+@@ -1012,7 +1026,7 @@ def attention_prologue(
+             SHIFT_W=rel_proj.shape[2],
+             HAS_TAU=tau is not None,
+             BLOCK_HQ=max(triton.next_power_of_2(num_q_heads), 16),
+-            BLOCK_E=block_e,
++            BLOCK_E=qr_block_e,
+             QR_TOKENS=qr_tokens,
+             num_warps=4,
+             enable_fp_fusion=False,
 diff --git a/vllm/models/inkling2/nvidia/ops/vision.py b/vllm/models/inkling2/nvidia/ops/vision.py
 index 662b429a9a..6533918cfc 100644
 --- a/vllm/models/inkling2/nvidia/ops/vision.py

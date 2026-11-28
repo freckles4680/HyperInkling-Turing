@@ -105,6 +105,8 @@ T2. **Speed on the card**: Triton emits no tensor-core MMA for sm75, so every `t
     kernel (`rel_prefill_kernel`). 90k profile (torch profiler, 1000 tokens): 1090 -> 497
     ms, attention 747 -> 152; now Marlin 174, cuBLAS (W8 above 64 rows) ~72, `_qr_rel_kernel`
     34 (Triton FMA dot, ~6x its write bound), the W8 dequantization's elementwise copies ~16.
+    Then the q/r launch at one token a program: 34 -> 12.6 ms, prefill 8k 2,792 and 90k
+    2,104 tok/s (profiled).
     The README table is still the headless run before both rounds.
 T3. **DSpark on the card** (in code): the draft's attention runs in `block_decode_attention`
     (Triton `rel_attention` on sm75, compiled in `bench/sm75_compile.py`). Its KV write is

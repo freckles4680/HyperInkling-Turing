@@ -107,6 +107,14 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   as far from either (old 0.0039 / 0.0808 mean, new 0.0038 / 0.0773): this model turns
   attention rounding at 1e-4 into that much KL through its loops and expert routing, and the
   new kernel is the closer one to Triton per row (2e-4 against 4.5e-4 on live inputs).
+  Every pair of the four variants scored (Triton, phased, register with 64 or 32 keys for
+  window layers) lands at 0.0038-0.0043 / 0.077-0.081 mean, median 5e-4 / 1e-3: as served
+  (32 keys), 0.0043 / 0.0782 against Triton.
+- **Turing, the separate q/r prologue launch at one token a program over 128 columns**
+  (`_qr_rel_kernel`, chunks of 2048+ tokens): 1490 -> 529 us a launch, the same bits (any
+  tiling of its 4 warps keeps each value's summation order; 1, 2 or 8 warps change the
+  bits). Its FMA dot at 8 tokens over 256 columns ran ~6x slower than its 134 MB of
+  writes. Prefill 8k 2,628 -> 2,792 tok/s, 90k 2,011 -> 2,104 (profiled).
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the
