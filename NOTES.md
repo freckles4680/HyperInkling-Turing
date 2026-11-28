@@ -84,6 +84,13 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   contiguous dims (16-byte stores: 4-byte ones 512 bytes apart took half the launch).
   17 us and 18 us; decode at 90k 39.4 -> 36.0 ms a step. 17 splits (two 32-key iterations
   each) against 34: 1 us slower, half the partials for the combine.
+- **Turing, full-layer decode on the same register kernel**, not the phased one: at 90k
+  keys and 5 tokens 1281 -> 364 us a launch (506 GB/s of KV), 8 tokens 1874 -> 594, and
+  faster at short context too (600 keys 74 -> 23); decode at 90k 36.0 -> 27.0 ms a step.
+  8 one-warp blocks per SM (249 registers a thread: 8 warps an SM), counting the 16-row
+  tiles along the tokens: 68 splits at one request and 5 tokens (34: 440 us, 85: 547 us,
+  past a whole wave). 8 tokens run two tiles that each read the KV (594 us against 364):
+  a block of two warps sharing the loads is the next step for k=7 verifies.
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the
