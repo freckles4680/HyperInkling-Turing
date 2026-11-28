@@ -181,7 +181,8 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
   bound there (INT8 ~270 GB/s, INT4 ~136, of ~600): fewer bytes buy nothing on this path.
   KL median against the INT8 server (bench/kl/corpus.json): head 0.0006 (top-1 97.7%),
   attention 0.0045 (94.6%), both 0.0054. Only gain: context 128k -> 141k (head or attention),
-  153k (both). A faster verify-size GEMV would need tensor cores (wmma), not fewer bits.
+  153k (both). A faster verify-size GEMV would need tensor cores (wmma), not fewer bits:
+  done since, `kernels/sm75/w8_gemm.cu` (NOTES.md), 90k decode 42.9 -> 39.4 ms a step.
 - Fewer bits, KL median (as served 0.0031, round to nearest with clip search): attention INT4
   0.0081 (g32 0.0064, only layers 0-5 and 18-23 0.0048, g32 there 0.0042), INT6 0.0036; LM head
   INT4 0.0042 (g64 0.0039) for ~13k tokens of context and a slower kernel; 3-bit for the 32 / 64

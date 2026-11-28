@@ -64,6 +64,16 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   ~45% of bandwidth on these small matrices, slower than the bf16 GEMV it replaced.
   The Triton kernel (`ops/linear_w8.py`) reaches 80-90%, and
   projects a full layer's q/k/v (three different inputs) in one launch.
+- **Turing, INT8 linears of 1-8 rows on `mma.sync`, not the dot-free GEMV**
+  (`kernels/sm75/w8_gemm.cu`): the GEMV does every multiply-add on FMA and at verify size
+  (5-8 rows) was compute bound at ~290 GB/s. m16n8k8 with the weight as A (16 channels x 8
+  inputs, the rows as N): qkvr 69 -> 41 us, wo 37 -> 18, LM head 1630 -> 840 (~550 GB/s);
+  decode at 90k 42.9 -> 39.4 ms a step. Codes go to fp16 exactly (byte_perm under 0x64,
+  minus 1152); each group of 128 inputs sums into fresh fp32 accumulators, then takes its
+  scale in fp32, so only the summation order changes (decode KL against the GEMV within
+  run-to-run noise). One row: a tie on the large matrices, so they keep the GEMV there.
+  A block is 4-8 warps splitting K over one 16-channel tile, summed in warp order (outputs
+  repeat bit for bit).
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the

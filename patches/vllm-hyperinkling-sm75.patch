@@ -1,4 +1,4 @@
-From dc0fc55ea30aa0a6459e83ec4fff6996fa58e6ec Mon Sep 17 00:00:00 2001
+From f190356dc811c8026892caf73ef60edd5b607193 Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -127,6 +127,13 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
 - HYPERINKLING_FP16_CHECK=1: Inkling2LoopModel.forward logs each new record
   of the residual stream's max |value| above 4096, and any non-finite
   value, by layer and pass (fp16 headroom on Turing; run eager).
+- W8 linears of 1-8 rows on sm75 on the fp16 tensor cores (w8_tc_sm75): a
+  mma.sync m16n8k8 kernel of the HyperInkling repository (kernels/sm75/w8_gemm.cu,
+  through ctypes from HYPERINKLING_SM75_LIB), each 128-input group summed into
+  fresh fp32 accumulators and then scaled in fp32 (only the summation order
+  differs from _w8_gemv_kernel); one row only below 4096 outputs; gemv3_sm75's
+  three-input q/k/v too. HYPERINKLING_SM75_W8_TC=0 keeps the Triton GEMV. At 5-8
+  rows on a 2080 Ti: qkvr 69 -> 41 us, wo 37 -> 18, LM head 1630 -> 840.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -136,45 +143,45 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../serve/middleware/authenticate.py          |  34 +-
  vllm/envs.py                                  |   6 +
  vllm/models/inkling/nvidia/ops/sconv.py       |  10 +-
- vllm/models/inkling/nvidia/sconv_swa_attn.py  | 147 +++++++-
- vllm/models/inkling2/nvidia/attention.py      |  74 +++-
- vllm/models/inkling2/nvidia/dspark.py         | 197 ++++++++--
+ vllm/models/inkling/nvidia/sconv_swa_attn.py  | 147 +++++-
+ vllm/models/inkling2/nvidia/attention.py      |  74 ++-
+ vllm/models/inkling2/nvidia/dspark.py         | 197 ++++++--
  vllm/models/inkling2/nvidia/loop.py           |  54 ++-
- vllm/models/inkling2/nvidia/model.py          | 119 +++++-
- vllm/models/inkling2/nvidia/moe.py            | 110 +++++-
- vllm/models/inkling2/nvidia/ops/__init__.py   |  72 ++++
+ vllm/models/inkling2/nvidia/model.py          | 119 ++++-
+ vllm/models/inkling2/nvidia/moe.py            | 110 ++++-
+ vllm/models/inkling2/nvidia/ops/__init__.py   |  72 +++
  vllm/models/inkling2/nvidia/ops/activation.py |  17 +-
- vllm/models/inkling2/nvidia/ops/attention.py  |  50 ++-
- .../inkling2/nvidia/ops/attention_sm75.py     | 322 ++++++++++++++++
+ vllm/models/inkling2/nvidia/ops/attention.py  |  50 +-
+ .../inkling2/nvidia/ops/attention_sm75.py     | 322 +++++++++++++
  .../inkling2/nvidia/ops/attention_sm90.py     |  37 +-
- vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++++
+ vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++
  vllm/models/inkling2/nvidia/ops/conv_mix.py   |   2 +-
- vllm/models/inkling2/nvidia/ops/dspark.py     |  87 +++--
+ vllm/models/inkling2/nvidia/ops/dspark.py     |  87 +++-
  vllm/models/inkling2/nvidia/ops/e4m3.py       |  10 +
  vllm/models/inkling2/nvidia/ops/linear.py     |  22 +-
- vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 +++++++++++
- vllm/models/inkling2/nvidia/ops/linear_w8.py  | 346 ++++++++++++++++++
+ vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 ++++++++
+ vllm/models/inkling2/nvidia/ops/linear_w8.py  | 456 ++++++++++++++++++
  .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
- vllm/models/inkling2/nvidia/ops/lookup.py     | 233 ++++++++++++
+ vllm/models/inkling2/nvidia/ops/lookup.py     | 233 +++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
- vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 ++++++++++++++
+ vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 +++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/moe_sm90.py   |  13 +-
  vllm/models/inkling2/nvidia/ops/sconv.py      |   3 +-
  vllm/models/inkling2/nvidia/ops/vision.py     |  55 ++-
  vllm/models/inkling2/nvidia/sconv.py          |   3 +-
- vllm/models/inkling2/nvidia/vision.py         |  46 ++-
- vllm/models/inkling2/processing.py            |  50 ++-
+ vllm/models/inkling2/nvidia/vision.py         |  46 +-
+ vllm/models/inkling2/processing.py            |  50 +-
  vllm/models/inkling2/quant_config.py          |  20 +-
  vllm/models/inkling2/speculator.py            |  24 +-
  vllm/models/inkling2/speculator_config.py     |  19 +-
  vllm/v1/core/kv_cache_manager.py              |   3 +
  vllm/v1/core/sched/scheduler.py               |  38 +-
  vllm/v1/core/single_type_kv_cache_manager.py  |   4 +
- vllm/v1/engine/core.py                        |  84 +++++
- vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++++
- vllm/v1/structured_output/backend_xgrammar.py |  41 ++-
- 44 files changed, 3004 insertions(+), 193 deletions(-)
+ vllm/v1/engine/core.py                        |  84 ++++
+ vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++
+ vllm/v1/structured_output/backend_xgrammar.py |  41 +-
+ 44 files changed, 3114 insertions(+), 193 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
@@ -2918,10 +2925,10 @@ index 0000000000..8bcd77f4da
 +        return w4_matmul(x.contiguous(), self.packed, self.scale, self.zero, out)
 diff --git a/vllm/models/inkling2/nvidia/ops/linear_w8.py b/vllm/models/inkling2/nvidia/ops/linear_w8.py
 new file mode 100644
-index 0000000000..be3807872e
+index 0000000000..13623f9a25
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/linear_w8.py
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,456 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HyperInkling W8A16 linears: bf16 weights quantized at load time to int8
@@ -2938,13 +2945,18 @@ index 0000000000..be3807872e
 +released checkpoint as is.
 +"""
 +
++import ctypes
++import functools
 +import os
 +
 +import torch
 +
++from vllm.logger import init_logger
 +from vllm.triton_utils import tl, triton
 +
 +from . import is_sm75
++
++logger = init_logger(__name__)
 +
 +GROUP = 128
 +
@@ -3080,6 +3092,106 @@ index 0000000000..be3807872e
 +
 +_NO_SEGMENT = 1 << 30  # C1, C2 past any column: every column takes X's first M rows
 +
++# Turing: up to this many rows on the tensor-core kernel (kernels/sm75/w8_gemm.cu).
++SM75_TC_MAX_M = 8
++
++
++class _W8Args(ctypes.Structure):
++    _fields_ = [
++        ("x", ctypes.c_void_p),
++        ("w", ctypes.c_void_p),
++        ("s", ctypes.c_void_p),
++        ("y", ctypes.c_void_p),
++        ("stride_x", ctypes.c_int64),
++        ("stride_w", ctypes.c_int64),
++        ("stride_s", ctypes.c_int64),
++        ("stride_y", ctypes.c_int64),
++        ("m", ctypes.c_int32),
++        ("n", ctypes.c_int32),
++        ("k", ctypes.c_int32),
++        ("c1", ctypes.c_int32),
++        ("c2", ctypes.c_int32),
++        ("tiles1", ctypes.c_int32),
++        ("tiles2", ctypes.c_int32),
++        ("y_fp32", ctypes.c_int32),
++    ]
++
++
++def load_tc_library(path: str) -> ctypes.CDLL | None:
++    """The W8 tensor-core kernel of an sm75 library, or None (an older build)."""
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_w8_abi") or lib.hi_sm75_w8_abi() != 1:
++        return None
++    lib.hi_sm75_w8_gemm.restype = ctypes.c_int
++    lib.hi_sm75_w8_gemm.argtypes = [ctypes.POINTER(_W8Args), ctypes.c_int, ctypes.c_void_p]
++    return lib
++
++
++@functools.cache
++def _tc_library() -> ctypes.CDLL | None:
++    """HYPERINKLING_SM75_LIB's W8 kernel; HYPERINKLING_SM75_W8_TC=0 keeps the
++    Triton GEMV (to compare)."""
++    path = os.environ.get("HYPERINKLING_SM75_LIB", "")
++    if not path or os.environ.get("HYPERINKLING_SM75_W8_TC") == "0":
++        return None
++    lib = load_tc_library(path)
++    if lib is None:
++        logger.warning(
++            "HyperInkling: %s has no W8 tensor-core kernel: run "
++            "scripts/build-sm75-kernels.sh again (W8 decode stays on Triton)",
++            path,
++        )
++    else:
++        logger.info(
++            "HyperInkling: sm75 W8 linears of 1-%d rows on tensor cores", SM75_TC_MAX_M
++        )
++    return lib
++
++
++def _tc_takes(x, q, scale, out, m) -> bool:
++    """Whether `w8_tc_sm75` takes this call: fp16 rows (2-8, or 1 on matrices
++    below 4096 outputs, where the GEMV is slower; on larger ones they tie),
++    16-byte aligned rows."""
++    n = q.shape[0]
++    return (
++        (2 <= m <= SM75_TC_MAX_M or (m == 1 and n < 4096))
++        and x.dtype == torch.float16
++        and out.dtype in (torch.float16, torch.float32)
++        and q.dtype == torch.int8
++        and scale is not None
++        and x.stride(1) == q.stride(1) == scale.stride(1) == out.stride(1) == 1
++        and x.stride(0) % 8 == 0
++        and q.stride(0) % 16 == 0
++        and x.data_ptr() % 16 == 0
++        and q.data_ptr() % 16 == 0
++        and _tc_library() is not None
++    )
++
++
++def w8_tc_sm75(x3, q, scale, out, m, c1, c2, lib=None) -> torch.Tensor:
++    """`out [m, N]` on the tensor cores (kernels/sm75/w8_gemm.cu): columns below
++    `c1` from `x3[:m]`, up to `c2` from `x3[m:2m]`, the rest from `x3[2m:]`
++    (`c1 = c2 = N`: all from `x3[:m]`). A block's warps split the weight's K:
++    8 on the large matrices, 4 below 4096 outputs. On a 2080 Ti at 5-8 rows
++    (L2-cold): qkvr 69 -> 41 us, wo 37 -> 18, the LM head 1630 -> 840."""
++    lib = lib or _tc_library()
++    n, k = q.shape
++    assert k % GROUP == 0 and 1 <= m <= SM75_TC_MAX_M and 0 <= c1 <= c2 <= n
++    tiles1 = -(-c1 // 16)
++    tiles2 = tiles1 + -(-(c2 - c1) // 16)
++    args = _W8Args(
++        x=x3.data_ptr(), w=q.data_ptr(), s=scale.data_ptr(), y=out.data_ptr(),
++        stride_x=x3.stride(0), stride_w=q.stride(0), stride_s=scale.stride(0),
++        stride_y=out.stride(0), m=m, n=n, k=k, c1=c1, c2=c2, tiles1=tiles1,
++        tiles2=tiles2, y_fp32=int(out.dtype == torch.float32),
++    )  # fmt: skip
++    warps = 8 if n >= 4096 else 4
++    stream = torch.cuda.current_stream(x3.device).cuda_stream if x3.is_cuda else 0
++    error = lib.hi_sm75_w8_gemm(ctypes.byref(args), warps, ctypes.c_void_p(stream))
++    if error:
++        raise RuntimeError(f"hi_sm75_w8_gemm: error {error}")
++    return out
++
 +
 +def gemv3_sm75(x3, w, scale, out, c1, c2, tile):
 +    """`out [M, N]`: columns below `c1` are `x3[:M] @ w.T`, columns up to `c2`
@@ -3160,6 +3272,8 @@ index 0000000000..be3807872e
 +def _w8_matmul_sm75(x, q, scale, out):
 +    m, k = x.shape
 +    n = q.shape[0]
++    if _tc_takes(x, q, scale, out, m):
++        return w8_tc_sm75(x, q, scale, out, m, n, n)
 +    if m <= SM75_GEMV_MAX_M:
 +        return w8_gemv_sm75(x, q, scale, out, sm75_gemv_tile(m, n))
 +    for start in range(0, n, 8192):
@@ -3251,9 +3365,12 @@ index 0000000000..be3807872e
 +        if is_sm75() and self._one_launch(rows, col_ranges):
 +            m, bn = rows[0], sm75_gemv_tile(rows[0], self.size_n)[1]
 +            c1, c2 = col_ranges[1][0], col_ranges[2][0]
++            x3 = torch.cat(inputs)
++            y = torch.empty((m, self.size_n), dtype=x3.dtype, device=x3.device)
++            if _tc_takes(x3, self.q, self.scale, y, m):
++                w8_tc_sm75(x3, self.q, self.scale, y, m, c1, c2)
++                return [y[:, lo:hi] for lo, hi in col_ranges]
 +            if c1 % bn == 0 and c2 % bn == 0:
-+                x3 = torch.cat(inputs)
-+                y = torch.empty((m, self.size_n), dtype=x3.dtype, device=x3.device)
 +                tile = sm75_gemv_tile(m, self.size_n)
 +                gemv3_sm75(x3, self.q, self.scale, y, c1, c2, tile)
 +                return [y[:, lo:hi] for lo, hi in col_ranges]

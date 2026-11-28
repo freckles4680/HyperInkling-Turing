@@ -14,8 +14,9 @@ Turing:
 
 - **Attention.** Prefill and long-context decode run on the fp16 tensor cores, in a CUDA
   `wmma` kernel built outside vLLM (`kernels/sm75/`, `scripts/build-sm75-kernels.sh`).
-- **Linear layers at decode size.** INT8 GEMVs that use no `tl.dot`, with tiles measured on
-  a 2080 Ti (`gemv_sm75`, `gemv3_sm75`).
+- **Linear layers at decode size.** INT8 linears of 1-8 rows (decode and verify) on the fp16
+  tensor cores, in a CUDA `mma.sync` kernel (`kernels/sm75/w8_gemm.cu`); GEMVs that use no
+  `tl.dot` for the rest, with tiles measured on a 2080 Ti (`gemv_sm75`, `gemv3_sm75`).
 - **Tile sizes.** Smaller tiles wherever the Ampere ones went past 64 KB of shared memory.
   `bench/sm75_compile.py` checks every kernel offline, with no GPU.
 
@@ -102,7 +103,7 @@ At 8k with a desktop running, a step takes ~28-31 ms here and, from upstream's f
 |---|---|---|
 | activations | fp16 (Turing has no bf16); bf16 checkpoint tensors cast at load | |
 | routed experts (most of the weights) | INT4 g128 asymmetric (AWQ layout), GPTQ-calibrated | Marlin MoE, fp16 |
-| attention projections | INT8 g128, quantized at load | up to 64 rows: dot-free Triton GEMV; above: dequantized blocks on cuBLAS |
+| attention projections | INT8 g128, quantized at load | 1-8 rows: CUDA tensor-core kernel (`kernels/sm75/w8_gemm.cu`); up to 64: dot-free Triton GEMV; above: dequantized blocks on cuBLAS |
 | LM head | INT8 g128, fp32 logits (shared with the drafter) | same |
 | token embeddings | INT8 g128, in pinned host RAM | lookup |
 | KV cache | FP8 E4M3, emulated in software (no FP8 hardware) | CUDA `wmma` attention on fp16 tensor cores (`kernels/sm75/`) |
@@ -250,7 +251,7 @@ checkpoint with Inkling 2 Mini's architecture. The steps are in
 | `scripts/serve-switch.sh`, `model_switch.py`, `models.toml` | one address, the model each request names (`docs/clef.md`) |
 | `scripts/clef.sh`, `clef_server.py`, `setup-clef.sh` | Cloudflare Clef (decision model) on Turing |
 | `start.sh` | the launcher; every knob is an env var |
-| `kernels/sm75/`, `scripts/build-sm75-kernels.sh` | the Turing tensor-core attention kernel |
+| `kernels/sm75/`, `scripts/build-sm75-kernels.sh` | the Turing tensor-core attention and W8 linear kernels |
 | `patches/` | the vLLM patch and its base commit (`BASE`) |
 | `scripts/` | `setup-vllm.sh`, `build-vllm.sh`, `turing-report.sh`, `wizard.py`, `quick_bench.py`, ... |
 | `bench/` | speed, profiles, memory matrix, KL eval, quality battery, `sm75_compile.py` |
