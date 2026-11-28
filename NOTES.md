@@ -115,6 +115,13 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   tiling of its 4 warps keeps each value's summation order; 1, 2 or 8 warps change the
   bits). Its FMA dot at 8 tokens over 256 columns ran ~6x slower than its 134 MB of
   writes. Prefill 8k 2,628 -> 2,792 tok/s, 90k 2,011 -> 2,104 (profiled).
+- **Turing, INT8 linears above 64 rows: dequantized in one launch, the product written
+  into `out`** (`_w8_dequant_kernel`, `torch.mm(out=)`), not `q.to() * scale.to()` and a
+  copy: 3 elementwise launches and a copy a linear were 16 ms per 1000 prompt tokens; now
+  5.7. The same bits (an int8 code and an fp16 scale multiply exactly in fp32, rounded
+  once; every code x every bf16 scale checked). A linear 15-30% faster; prefill 8k 2,792
+  -> 2,896 tok/s, 90k 2,104 -> 2,164. The dequantized weight is still written and read
+  once a chunk (a W8A16 tensor-core GEMM would skip it, with other summation order).
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the

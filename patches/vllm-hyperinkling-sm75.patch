@@ -1,4 +1,4 @@
-From 6306d9108c3fee73636c8a81739a4038bf36c5d3 Mon Sep 17 00:00:00 2001
+From 57058d7d1b1a0f623c466c1d945e6ed61ce2a058 Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -155,6 +155,10 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
 - The separate q/r prologue launch (_qr_rel_kernel, 2048+ tokens) on sm75 at one
   token a program over 128 columns (_prologue_qr_tokens, _qr_block_e), the same
   bits as 8 tokens over 256: 2080 Ti, 2048 tokens, 1490 -> 529 us a launch.
+- sm75 W8 linears above 64 rows dequantize in one launch (_w8_dequant_kernel) and
+  write the cuBLAS product into `out` (torch.mm(out=)) instead of three elementwise
+  launches and a copy: the same bits. HYPERINKLING_SM75_W8_DEQUANT=0 keeps the old
+  path. A prefill linear 15-30% faster.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -173,7 +177,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/__init__.py   |  72 +++
  vllm/models/inkling2/nvidia/ops/activation.py |  17 +-
  vllm/models/inkling2/nvidia/ops/attention.py  |  68 ++-
- .../inkling2/nvidia/ops/attention_sm75.py     | 492 ++++++++++++++++++
+ .../inkling2/nvidia/ops/attention_sm75.py     | 492 +++++++++++++++++
  .../inkling2/nvidia/ops/attention_sm90.py     |  37 +-
  vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++
  vllm/models/inkling2/nvidia/ops/conv_mix.py   |   2 +-
@@ -181,7 +185,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/e4m3.py       |  10 +
  vllm/models/inkling2/nvidia/ops/linear.py     |  22 +-
  vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 ++++++++
- vllm/models/inkling2/nvidia/ops/linear_w8.py  | 456 ++++++++++++++++
+ vllm/models/inkling2/nvidia/ops/linear_w8.py  | 493 ++++++++++++++++++
  .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
  vllm/models/inkling2/nvidia/ops/lookup.py     | 233 +++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
@@ -202,7 +206,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/engine/core.py                        |  84 +++
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
- 44 files changed, 3323 insertions(+), 197 deletions(-)
+ 44 files changed, 3360 insertions(+), 197 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
@@ -3147,10 +3151,10 @@ index 0000000000..8bcd77f4da
 +        return w4_matmul(x.contiguous(), self.packed, self.scale, self.zero, out)
 diff --git a/vllm/models/inkling2/nvidia/ops/linear_w8.py b/vllm/models/inkling2/nvidia/ops/linear_w8.py
 new file mode 100644
-index 0000000000..13623f9a25
+index 0000000000..4c1ff69a06
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/linear_w8.py
-@@ -0,0 +1,456 @@
+@@ -0,0 +1,493 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HyperInkling W8A16 linears: bf16 weights quantized at load time to int8
@@ -3491,6 +3495,29 @@ index 0000000000..13623f9a25
 +    return gemv_sm75(x, q, scale, out, tile)
 +
 +
++@triton.jit
++def _w8_dequant_kernel(Q, S, W, k, stride_q, stride_s, stride_w, GROUP_K: tl.constexpr,
++                       BK: tl.constexpr):
++    """Columns `[pid1 * BK, + BK)` of row `pid0` of dequant(q, scale) in W's dtype, as
++    `q.to(dtype) * scale.to(dtype)` rounds it: both factors are exact in fp32 and so is
++    their product, rounded once."""
++    row = tl.program_id(0).to(tl.int64)
++    cols = tl.program_id(1) * BK + tl.arange(0, BK)
++    mask = cols < k
++    q = tl.load(Q + row * stride_q + cols, mask, other=0).to(tl.float32)
++    s = tl.load(S + row * stride_s + cols // GROUP_K, mask, other=0)
++    s = s.to(W.dtype.element_ty).to(tl.float32)
++    tl.store(W + row * stride_w + cols, (q * s).to(W.dtype.element_ty), mask)
++
++
++@functools.cache
++def _fused_dequant() -> bool:
++    """Whether the sm75 prefill linears dequantize in one launch and write the
++    product into `out` (HYPERINKLING_SM75_W8_DEQUANT=0: three elementwise
++    launches and a copy, as before; the same bits)."""
++    return os.environ.get("HYPERINKLING_SM75_W8_DEQUANT") != "0"
++
++
 +def _w8_matmul_sm75(x, q, scale, out):
 +    m, k = x.shape
 +    n = q.shape[0]
@@ -3498,12 +3525,26 @@ index 0000000000..13623f9a25
 +        return w8_tc_sm75(x, q, scale, out, m, n, n)
 +    if m <= SM75_GEMV_MAX_M:
 +        return w8_gemv_sm75(x, q, scale, out, sm75_gemv_tile(m, n))
++    fused = _fused_dequant() and q.stride(1) == 1 and scale.stride(1) == 1
 +    for start in range(0, n, 8192):
 +        rows = slice(start, start + 8192)
-+        w = (
-+            q[rows].to(x.dtype).unflatten(1, (-1, GROUP)) * scale[rows].to(x.dtype)[..., None]
-+        ).flatten(1)
-+        out[:, rows] = x @ w.T
++        if not fused:
++            w = (
++                q[rows].to(x.dtype).unflatten(1, (-1, GROUP)) * scale[rows].to(x.dtype)[..., None]
++            ).flatten(1)
++            out[:, rows] = x @ w.T
++            continue
++        count = min(n, start + 8192) - start
++        w = torch.empty((count, k), dtype=x.dtype, device=x.device)
++        _w8_dequant_kernel[(count, triton.cdiv(k, 1024))](
++            q[rows], scale[rows], w, k, q.stride(0), scale.stride(0), w.stride(0),
++            GROUP_K=GROUP, BK=1024, num_warps=4,
++        )  # fmt: skip
++        dst = out[:, rows]
++        if dst.is_contiguous():
++            torch.mm(x, w.T, out=dst)
++        else:
++            dst.copy_(x @ w.T)
 +    return out
 +
 +

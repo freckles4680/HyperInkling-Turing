@@ -7,6 +7,9 @@ Triton GEMV it replaces at decode and verify size, at the model's shapes.
 Both kernels keep products and the group scales in fp32 and differ only in summation
 order: the outputs must be as close to an fp64 reference as the Triton kernel's (fp16
 rounding of the output), and repeat bit for bit.
+
+test_dequant_*: the prefill linears' fused dequantization (`_w8_dequant_kernel`, above 64
+rows, then cuBLAS) bit for bit against the elementwise one it replaced.
 """
 
 import os
@@ -81,3 +84,45 @@ def test_against_gemv(name, m, fp32_out):
     bound = scale * (1e-5 if fp32_out else 2 ** -10)
     assert err_new <= err_old + bound, (err_new, err_old)
     assert (new.double() - old.double()).abs().max().item() <= 2 * bound
+
+
+def test_dequant_codes():
+    """`_w8_dequant_kernel` (prefill linears above 64 rows) against the elementwise
+    `q.to(fp16) * scale.to(fp16)` it replaces: every int8 code times every finite bf16
+    scale, bit for bit."""
+    codes = torch.arange(-128, 128, dtype=torch.int16).to(torch.int8).cuda()
+    scales = torch.arange(0, 65536, dtype=torch.int32).to(torch.int16).view(torch.bfloat16).cuda()
+    scales = scales[torch.isfinite(scales.float())]
+    for chunk in scales.split(8192):
+        n = chunk.shape[0]
+        q = codes[None].expand(n, 256).contiguous()  # two groups of 128 a row
+        s = chunk[:, None].expand(n, 2).contiguous()
+        want = (q.half().unflatten(1, (-1, L.GROUP)) * s.half()[..., None]).flatten(1)
+        got = torch.empty_like(want)
+        L._w8_dequant_kernel[(n, 1)](
+            q, s, got, 256, q.stride(0), s.stride(0), got.stride(0), GROUP_K=L.GROUP, BK=1024
+        )
+        assert torch.equal(want.view(torch.int16), got.view(torch.int16))
+
+
+@pytest.mark.parametrize("name", ["qkvr", "wo", "odd"])
+@pytest.mark.parametrize("m", [65, 600, 2048])
+def test_dequant_linear(name, m, monkeypatch):
+    """The prefill linear with the fused dequantization, into a contiguous and a strided
+    `out`, bit for bit against the elementwise path (HYPERINKLING_SM75_W8_DEQUANT=0)."""
+    n, k, _ = SHAPES[name]
+    torch.manual_seed(m)
+    q, scale = L.quantize_int8(torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02)
+    x = torch.randn(m, k, device="cuda", dtype=torch.float16)
+    outs = []
+    for flag in ("0", "1"):
+        monkeypatch.setenv("HYPERINKLING_SM75_W8_DEQUANT", flag)
+        L._fused_dequant.cache_clear()
+        wide = torch.empty(m, n + 64, device="cuda", dtype=torch.float16)
+        outs.append([
+            L._w8_matmul_sm75(x, q, scale, torch.empty(m, n, device="cuda", dtype=torch.float16)),
+            L._w8_matmul_sm75(x, q, scale, wide[:, 64:]),
+        ])  # fmt: skip
+    L._fused_dequant.cache_clear()
+    for a, b in zip(*outs):
+        assert torch.equal(a, b)
