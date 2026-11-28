@@ -4,6 +4,10 @@
 // 2080 Ti that is 74% of an 8k prefill and, at 90k tokens, ~43 ms of a decode step whose KV
 // reads take ~3 ms at the card's bandwidth.
 //
+// rel_decode_kernel and rel_prefill_kernel, at the end, do the same work in registers on
+// mma.sync (decode partials and prefill); this phased kernel stays for the CPU build
+// (tests) and as the fallback.
+//
 // Same contract as `_rel_attention_kernel` over a uint8 E4M3 cache, for two of its modes:
 // - MODE_PARTIAL: fp32 split partials with log2 LSEs (decode and verify, merged by
 //   `_rel_decode_combine_kernel`);
@@ -739,6 +743,283 @@ __global__ void __launch_bounds__(32) rel_decode_kernel(const Args a) {
     if (t == 0) a.lse[part] = l[h] == 0.0f ? -INFINITY : m[h] + log2f(l[h]);
   }
 }
+
+// ---- Prefill (MODE_OUT_LSE) in registers, K and V shared ---------------------------------
+// The phased kernel above ran a 90k-token prefill's attention at ~7 TFLOPS (69% of that
+// prefill on a 2080 Ti, whose fp16 tensor cores with fp32 accumulators reach ~45 in
+// cuBLAS). Here, as in rel_decode_kernel, each warp keeps its 16 rows' Q, S, P and O in
+// registers on mma.sync m16n8k8 with an online softmax; the block's warps share K and V
+// through shared memory: BN_ keys an iteration, decoded to fp16 once (16-byte chunks
+// XOR-swizzled by key, so that ldmatrix reads 8 keys without bank conflicts) and read with
+// ldmatrix (K: the B fragments of S = Q K^T; V, transposed: those of O += P V). The next
+// iteration's bytes are read into registers while this one computes. A tile that every row
+// sees whole skips the mask: without relative logits (a full layer away from the diagonal)
+// or, in a sliding-window layer, with them for every key. Same rows (tokens x GQA group),
+// logits, output and LSE as rel_attention_kernel's MODE_OUT_LSE. A 2048-token chunk on a
+// 2080 Ti: a full layer at 90k tokens 327 -> 67 ms (33 TFLOPS), a sliding-window layer
+// 5.0 -> 1.2 ms. Blocks of 4 warps (two an SM: 32 KB of shared memory and up to 255
+// registers a thread each), 64 keys an iteration for full layers and 32 for window ones.
+template <int BN_>
+struct PrefillShared {
+  uint4 k[BN_ * 16];  // key j, fp16 chunk c (dims [8c, 8c + 8)) at j * 16 + (c ^ (j & 7))
+  uint4 v[BN_ * 16];
+};
+
+static DEV void ldsm_x4(uint32_t (&r)[4], const uint4* p) {
+  const uint32_t addr = (uint32_t)__cvta_generic_to_shared(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+static DEV void ldsm_x4_trans(uint32_t (&r)[4], const uint4* p) {
+  const uint32_t addr = (uint32_t)__cvta_generic_to_shared(p);
+  asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+               : "r"(addr));
+}
+
+// 16 E4M3 bytes -> fp16 chunks 0 (dims [0, 8)) and 1 (dims [8, 16)).
+static DEV void decode16(uint4 raw, uint4& c0, uint4& c1) {
+  c0 = make_uint4(decode2(raw.x & 0xFFFFu), decode2(raw.x >> 16), decode2(raw.y & 0xFFFFu),
+                  decode2(raw.y >> 16));
+  c1 = make_uint4(decode2(raw.z & 0xFFFFu), decode2(raw.z >> 16), decode2(raw.w & 0xFFFFu),
+                  decode2(raw.w >> 16));
+}
+
+template <int NW, int BN_, bool EARLY>
+__global__ void __launch_bounds__(NW * 32) rel_prefill_kernel(const Args a) {
+  constexpr int NTILE = BN_ / 8;                 // 8-key tiles an iteration
+  constexpr int LD = BN_ * 8 / (NW * 32);        // 16-byte chunks of K (and of V) a thread
+  static_assert(LD >= 1, "BN_ too small for the block");
+  __shared__ PrefillShared<BN_> sm;
+  const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+  Block b;
+  b.kv_head = blockIdx.y;
+  b.split = 0;
+  b.req = blockIdx.z;
+  b.q_start = a.cu_seqlens_q[b.req];
+  b.q_len = a.cu_seqlens_q[b.req + 1] - b.q_start;
+  b.group_inv = (65536 + a.group - 1) / a.group;
+  b.tokens = (NW * ROWS) / a.group;
+  b.first_tok = blockIdx.x * b.tokens;
+  if (b.first_tok >= b.q_len) return;
+  b.seqlen_k = a.seq_lens[b.req];
+  b.past = b.seqlen_k - b.q_len;
+  const int32_t last = b.first_tok + b.tokens < b.q_len ? b.first_tok + b.tokens : b.q_len;
+  const int32_t pos_lo = a.draft ? b.seqlen_k - 1 : b.past + b.first_tok;
+  const int32_t pos_hi = a.draft ? b.seqlen_k - 1 : b.past + last - 1;
+  int32_t n_lo = 0;
+  if (a.window > 0 && pos_lo - (a.window - 1) > 0) n_lo = (pos_lo - (a.window - 1)) / BN_;
+  const int32_t n_hi = ((pos_hi + 1 < b.seqlen_k ? pos_hi + 1 : b.seqlen_k) + BN_ - 1) / BN_;
+  b.qk_scale = a.softmax_scale * LOG2E * 256.0f;
+
+  const Row rows[2] = {row_of(a, b, w, g), row_of(a, b, w, g + 8)};
+  // Q as A fragments: dims [8c + 2t, 8c + 2t + 2) of rows g and g + 8, chunk c.
+  uint32_t q[2][16];
+  int32_t pos[2];
+  const uint16_t* rel_row[2];
+  const int32_t e_pad = a.extent + 256;
+  for (int h = 0; h < 2; h++) {
+    const uint32_t* src =
+        (const uint32_t*)(a.q + rows[h].token * a.stride_q_t + (int64_t)rows[h].head * D) + t;
+    for (int c = 0; c < 16; c++) q[h][c] = rows[h].valid ? src[4 * c] : 0u;
+    pos[h] = a.draft ? b.seqlen_k - 1 : b.past + rows[h].tok;
+    // Sheared layout of attention_prologue (128-row query tiles).
+    int32_t tile_end = (rows[h].tok / 128 + 1) * 128;
+    if (tile_end > b.q_len) tile_end = b.q_len;
+    const int32_t rel_base = (b.past + tile_end + 127) / 128 * 128 - e_pad;
+    rel_row[h] = a.rel + rows[h].token * a.stride_rel_t + (int64_t)rows[h].head * e_pad - rel_base;
+  }
+  float o[16][4];
+  for (int c = 0; c < 16; c++) o[c][0] = o[c][1] = o[c][2] = o[c][3] = 0.0f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};  // l: this lane's part
+
+  uint4 kraw[LD], vraw[LD];
+  auto fetch = [&](int32_t n) {
+    for (int i = 0; i < LD; i++) {
+      const int idx = tid + i * NW * 32, j = idx >> 3, c = idx & 7;
+      const int32_t key = n * BN_ + j;
+      kraw[i] = vraw[i] = make_uint4(0, 0, 0, 0);
+      if (key < b.seqlen_k) {
+        kraw[i] = *(const uint4*)(kv_row(a, b, a.k, key) + 16 * c);
+        vraw[i] = *(const uint4*)(kv_row(a, b, a.v, key) + 16 * c);
+      }
+    }
+  };
+  auto stash = [&]() {
+    for (int i = 0; i < LD; i++) {
+      const int idx = tid + i * NW * 32, j = idx >> 3, c = idx & 7, s = j & 7;
+      uint4 c0, c1;
+      decode16(kraw[i], c0, c1);
+      sm.k[j * 16 + ((2 * c) ^ s)] = c0;
+      sm.k[j * 16 + ((2 * c + 1) ^ s)] = c1;
+      decode16(vraw[i], c0, c1);
+      sm.v[j * 16 + ((2 * c) ^ s)] = c0;
+      sm.v[j * 16 + ((2 * c + 1) ^ s)] = c1;
+    }
+  };
+  if (n_lo < n_hi) {
+    fetch(n_lo);
+    stash();
+  }
+  __syncthreads();
+  for (int32_t n = n_lo; n < n_hi; n++) {
+    if (n + 1 < n_hi) fetch(n + 1);
+    // What the tile needs, the same in the whole block: nothing but the scale (`plain`: every
+    // row sees every key, none within the extent), the relative logits of every key
+    // (`banded`: every row sees every key, all within the extent: a sliding-window layer's
+    // inner tiles; with EARLY only), or the mask too. Relative logits are read two keys at once (an even key:
+    // 4-byte aligned): with EARLY (sliding-window layers, where most tiles have them) before
+    // the products, to hide the reads; else after them (full layers: 16 more registers live
+    // across the products cost a block of 64 keys 4%).
+    const int32_t k0 = n * BN_;
+    const bool whole = k0 + BN_ - 1 <= pos_lo && k0 + BN_ <= b.seqlen_k &&
+                       (a.window <= 0 || pos_hi - k0 < a.window);
+    const bool plain = whole && (a.draft || pos_lo - (k0 + BN_ - 1) >= a.extent);
+    const bool banded = EARLY && whole && !a.draft && pos_hi - k0 < a.extent;
+    // Two keys' relative logits, if any of the two is visible within the extent.
+    auto load_pair = [&](int h, int nt) -> uint32_t {
+      const int32_t key = k0 + 8 * nt + 2 * t;
+      bool need = banded;
+      if (!plain && !banded)
+        for (int i = 0; i < 2; i++) {
+          const int32_t dist = pos[h] - (key + i);
+          need = need || (dist >= 0 && dist < a.extent && key + i < b.seqlen_k &&
+                          (a.window <= 0 || dist < a.window));
+        }
+      need = need && !plain && !a.draft && rows[h].valid;
+      return need ? *(const uint32_t*)(rel_row[h] + key) : 0u;
+    };
+    uint32_t pair[2][NTILE];
+    if (EARLY)
+      for (int h = 0; h < 2; h++)
+        for (int nt = 0; nt < NTILE; nt++) pair[h][nt] = load_pair(h, nt);
+    // S = Q K^T: ldmatrix matrix i of a call holds dim chunk 4cq + i of 8 keys.
+    float s[NTILE][4];
+    for (int nt = 0; nt < NTILE; nt++) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.0f;
+    for (int cq = 0; cq < 4; cq++) {
+      uint32_t kb[NTILE][4];
+      for (int nt = 0; nt < NTILE; nt++) {
+        const int j = 8 * nt + (lane & 7), c = 4 * cq + (lane >> 3);
+        ldsm_x4(kb[nt], &sm.k[j * 16 + (c ^ (lane & 7))]);
+      }
+      for (int i = 0; i < 4; i++)
+        for (int nt = 0; nt < NTILE; nt++)
+          mma_16x8x8(s[nt], q[0][4 * cq + i], q[1][4 * cq + i], kb[nt][i]);
+    }
+    // Logits (log2 units): scale, relative logits, mask.
+    if (plain) {
+      for (int nt = 0; nt < NTILE; nt++)
+        for (int e = 0; e < 4; e++) s[nt][e] *= b.qk_scale;
+    } else if (banded) {
+      for (int h = 0; h < 2; h++)
+        for (int nt = 0; nt < NTILE; nt++)
+          for (int i = 0; i < 2; i++) {
+            const float bias = rows[h].valid
+                                   ? half_bits_to_float((uint16_t)(pair[h][nt] >> (16 * i))) * LOG2E
+                                   : 0.0f;
+            float& x = s[nt][2 * h + i];
+            x = x * b.qk_scale + bias;
+          }
+    } else {
+      for (int h = 0; h < 2; h++)
+        for (int nt = 0; nt < NTILE; nt++) {
+          const int32_t key = k0 + 8 * nt + 2 * t;
+          const uint32_t two = EARLY ? pair[h][nt] : load_pair(h, nt);
+          for (int i = 0; i < 2; i++) {
+            const int32_t dist = pos[h] - (key + i);
+            const bool vis =
+                dist >= 0 && key + i < b.seqlen_k && (a.window <= 0 || dist < a.window);
+            const float bias =
+                vis && dist < a.extent && !a.draft && rows[h].valid
+                    ? half_bits_to_float((uint16_t)(two >> (16 * i))) * LOG2E
+                    : 0.0f;
+            float& x = s[nt][2 * h + i];
+            x = vis ? x * b.qk_scale + bias : -INFINITY;
+          }
+        }
+    }
+    // Online softmax: the rows' max over the quad, probabilities as fp16 A fragments.
+    float mx[2] = {-INFINITY, -INFINITY};
+    for (int nt = 0; nt < NTILE; nt++)
+      for (int e = 0; e < 4; e++) mx[e >> 1] = fmaxf(mx[e >> 1], s[nt][e]);
+    float alpha[2], ref[2];
+    for (int h = 0; h < 2; h++) {
+      mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xFFFFFFFFu, mx[h], 1));
+      mx[h] = fmaxf(mx[h], __shfl_xor_sync(0xFFFFFFFFu, mx[h], 2));
+      const float m_new = fmaxf(m[h], mx[h]);
+      ref[h] = m_new == -INFINITY ? 0.0f : m_new;
+      alpha[h] = exp2f(m[h] - ref[h]);  // 0 before the row's first finite logit
+      m[h] = m_new;
+    }
+    uint32_t pa[NTILE][2];
+    float sum[2] = {0.0f, 0.0f};
+    for (int nt = 0; nt < NTILE; nt++) {
+      float p[4];
+      for (int e = 0; e < 4; e++) {
+        p[e] = exp2f(s[nt][e] - ref[e >> 1]);
+        sum[e >> 1] += p[e];
+      }
+      pa[nt][0] = pack_half2(p[0], p[1]);
+      pa[nt][1] = pack_half2(p[2], p[3]);
+    }
+    l[0] = l[0] * alpha[0] + sum[0];
+    l[1] = l[1] * alpha[1] + sum[1];
+    for (int c = 0; c < 16; c++)
+      o[c][0] *= alpha[0], o[c][1] *= alpha[0], o[c][2] *= alpha[1], o[c][3] *= alpha[1];
+    // O += P V: ldmatrix (transposed) matrix i of a call holds dim chunk 4cq + i of 8 keys.
+    for (int kc = 0; kc < NTILE; kc++)
+      for (int cq = 0; cq < 4; cq++) {
+        uint32_t vb[4];
+        const int j = 8 * kc + (lane & 7), c = 4 * cq + (lane >> 3);
+        ldsm_x4_trans(vb, &sm.v[j * 16 + (c ^ (lane & 7))]);
+        for (int i = 0; i < 4; i++) mma_16x8x8(o[4 * cq + i], pa[kc][0], pa[kc][1], vb[i]);
+      }
+    __syncthreads();
+    if (n + 1 < n_hi) stash();
+    __syncthreads();
+  }
+  // Output (T, H, D) fp32 holding O / l (times 2^8: V moved into fp16 as value * 2^-8) and
+  // the natural-log LSE (H, T), by strides.
+  for (int h = 0; h < 2; h++) {
+    l[h] += __shfl_xor_sync(0xFFFFFFFFu, l[h], 1);
+    l[h] += __shfl_xor_sync(0xFFFFFFFFu, l[h], 2);
+  }
+  for (int h = 0; h < 2; h++) {
+    if (!rows[h].valid) continue;
+    const float denom = l[h] == 0.0f ? 1.0f : l[h];
+    float* dst = a.out + rows[h].token * a.stride_out_t + (int64_t)rows[h].head * a.stride_out_h;
+    for (int c = 0; c < 16; c++)
+      *(float2*)(dst + 8 * c + 2 * t) =
+          make_float2(o[c][2 * h] * 256.0f / denom, o[c][2 * h + 1] * 256.0f / denom);
+    if (t == 0) {
+      const float lse2 = l[h] == 0.0f ? -INFINITY : m[h] + log2f(l[h]);
+      a.lse[(int64_t)rows[h].head * a.stride_lse_h + rows[h].token * a.stride_lse_t] = lse2 * LN2;
+    }
+  }
+}
+
+template <int NW, int BN_, bool EARLY>
+static int launch_prefill_as(const Args& a, dim3 grid, cudaStream_t stream) {
+  static bool configured = false;
+  if (!configured) {
+    // Two 32 KB blocks an SM need Turing's whole 64 KB of shared memory.
+    cudaError_t error = cudaFuncSetAttribute(rel_prefill_kernel<NW, BN_, EARLY>,
+                                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                                             (int)cudaSharedmemCarveoutMaxShared);
+    if (error != cudaSuccess) return (int)error;
+    configured = true;
+  }
+  rel_prefill_kernel<NW, BN_, EARLY><<<grid, NW * 32, 0, stream>>>(a);
+  return (int)cudaGetLastError();
+}
+
+template <int NW, int BN_>
+static int launch_prefill(const Args& a, dim3 grid, cudaStream_t stream) {
+  return a.window > 0 ? launch_prefill_as<NW, BN_, true>(a, grid, stream)
+                      : launch_prefill_as<NW, BN_, false>(a, grid, stream);
+}
 #endif
 
 extern "C" {
@@ -779,6 +1060,20 @@ int hi_sm75_rel_decode(const Args* a, int num_reqs, int tiles, void* stream) {
   return (int)cudaGetLastError();
 }
 int hi_sm75_rel_decode_abi(void) { return 1; }
+// rel_prefill_kernel: MODE_OUT_LSE only (one split), blocks of `warps` (4 or 8) warps of 16
+// rows (`tiles` along the tokens, `warps * 16 / group` tokens each), `keys` (32 or 64) keys
+// an iteration.
+int hi_sm75_rel_prefill(const Args* a, int num_reqs, int tiles, int warps, int keys, void* stream) {
+  if (a->mode != MODE_OUT_LSE || a->num_splits != 1 || a->group > ROWS) return -1;
+  dim3 grid(tiles, a->num_kv_heads, num_reqs);
+  cudaStream_t s = (cudaStream_t)stream;
+  if (warps == 4 && keys == 64) return launch_prefill<4, 64>(*a, grid, s);
+  if (warps == 4 && keys == 32) return launch_prefill<4, 32>(*a, grid, s);
+  if (warps == 8 && keys == 64) return launch_prefill<8, 64>(*a, grid, s);
+  if (warps == 8 && keys == 32) return launch_prefill<8, 32>(*a, grid, s);
+  return -1;
+}
+int hi_sm75_rel_prefill_abi(void) { return 1; }
 #endif
 #ifdef COUNT_RESCALES
 void hi_sm75_rescales(long* out) { out[0] = rescales; out[1] = iterations; }

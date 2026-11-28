@@ -67,10 +67,11 @@ Key mechanisms of the port (spread across several files):
   Triton emits no tensor-core MMA for sm75 (`tl.dot` runs on FMA): decode-size linears go
   through the dot-free GEMV (`ops/linear_w8.py`, `gemv_sm75`), except the INT8 ones of 1-8
   rows (verify), which run on a CUDA `mma.sync` kernel (`kernels/sm75/w8_gemm.cu`,
-  `w8_tc_sm75`, `tests/test_sm75_w8.py`); attention (prefill and
-  split decode) through a CUDA `wmma` kernel outside the vLLM build, the sliding-window
-  decode through a register-only `mma.sync` kernel in the same file (`rel_decode_kernel`,
-  `registers=True`) (`kernels/sm75/`,
+  `w8_tc_sm75`, `tests/test_sm75_w8.py`); attention through CUDA `mma.sync` kernels outside
+  the vLLM build that keep a warp's rows in registers: `rel_decode_kernel` (split decode
+  partials) and `rel_prefill_kernel` (prefill, K and V shared by the block), with
+  `registers=True`; the older phased `wmma` kernel in the same file is the fallback and
+  what the CPU build tests (`kernels/sm75/`,
   `scripts/build-sm75-kernels.sh` -> `venv/hyperinkling_sm75.so`, `ops/attention_sm75.py`;
   it also compiles for the CPU, `tests/test_sm75_attention.py`).
 - The small loop kernels carry the reference numerics (fixed summation orders, no FMA

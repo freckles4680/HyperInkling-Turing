@@ -99,8 +99,13 @@ T2. **Speed on the card**: Triton emits no tensor-core MMA for sm75, so every `t
     42.9 ms -> 39.4 with the INT8 linears of 1-8 rows on `mma.sync`
     (`kernels/sm75/w8_gemm.cu`) -> 36.0 with the sliding-window decode on a register
     kernel (`rel_decode_kernel`) -> 27.0 with the full layers on it too (NOTES.md). Not
-    yet re-measured: `bench/context_bench.sh` (README table), k=7 verifies (two tiles each
-    read the KV), batches above one request.
+    yet re-measured: k=7 verifies (two tiles each read the KV), batches above one request.
+    2026-11-28 (prefill, `bench/context_bench.sh` one request, desktop on the card): 8k
+    1,977 -> 2,662 tok/s and 90k 912 -> 2,018 with the prefill attention on a register
+    kernel (`rel_prefill_kernel`). 90k profile (torch profiler, 1000 tokens): 1090 -> 497
+    ms, attention 747 -> 152; now Marlin 174, cuBLAS (W8 above 64 rows) ~72, `_qr_rel_kernel`
+    34 (Triton FMA dot, ~6x its write bound), the W8 dequantization's elementwise copies ~16.
+    The README table is still the headless run before both rounds.
 T3. **DSpark on the card** (in code): the draft's attention runs in `block_decode_attention`
     (Triton `rel_attention` on sm75, compiled in `bench/sm75_compile.py`). Its KV write is
     vLLM's `reshape_and_cache_flash` (core op, no FlashAttention kernel), and its RMSNorms

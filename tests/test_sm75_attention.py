@@ -5,6 +5,8 @@ the Triton kernel it replaces, on random paged E4M3 caches.
     venv/bin/python -m pytest -q -s tests/test_sm75_attention.py
 
 - test_device: the built library on the GPU against Triton's `rel_attention`.
+- test_register_decode, test_register_prefill: the kernels that keep a warp's rows in
+  registers (`rel_decode_kernel`, `rel_prefill_kernel`) against Triton.
 - test_cpu_phases: the same source compiled for the CPU (g++, HOST_EMU: the kernel's phases
   one lane after the other) against Triton. If this passes and test_device fails, the fault
   is in what only the GPU build has (tensor-core fragments, warp timing), not in the math.
@@ -209,6 +211,38 @@ def test_register_decode(heads, case):
     assert torch.equal(got[0], again[0]) and torch.equal(got[1], again[1])
 
 
+PREFILL = [case for case in CASES if case[6] == OUT_LSE]
+
+
+@pytest.mark.parametrize(
+    "heads,case,shape",
+    [(24, case, shape) for case in PREFILL for shape in ((4, 32), (4, 64), (8, 32), (8, 64))]
+    + [(h, case, (4, 64)) for h in (16, 48) for case in PREFILL],
+    ids=str,
+)
+def test_register_prefill(heads, case, shape):
+    """`rel_prefill_kernel` (prefill in registers, K and V shared by the block) against
+    Triton, with and without the relative logits, and bit for bit against itself."""
+    if not LIB.exists():
+        pytest.skip(f"{LIB} is not built (scripts/build-sm75-kernels.sh)")
+    lib = attention_sm75.load_library(str(LIB))
+    if not attention_sm75.has_register_prefill(lib):
+        pytest.skip(f"{LIB} has no rel_prefill_kernel: scripts/build-sm75-kernels.sh")
+    q_lens, seq_lens, splits, _, extent, window, mode = case
+    warps, keys = shape
+    x = _device(_inputs(1, q_lens, seq_lens, extent, heads))
+    for draft in (False, True):
+        want = _triton(x, splits, draft, window, mode)
+        run = lambda: _run(  # noqa: E731
+            attention_sm75.rel_attention_sm75, x, splits, draft, window, mode,
+            lib=lib, registers=True, warps=warps, keys=keys,
+        )  # fmt: skip
+        got = run()
+        _compare(want, got, mode)
+        again = run()
+        assert torch.equal(got[0], again[0]) and torch.equal(got[1], again[1])
+
+
 @pytest.mark.parametrize(
     "heads,case",
     [(24, case) for case in CASES[:CPU_CASES]] + HEADS[len(CASES) :: 3],
@@ -304,11 +338,20 @@ def test_speed():
             old = _time(lambda: _triton(x, 1, False, window, OUT_LSE), reps=3)
             new = _time(lambda: _sm75(x, 1, False, lib, window, OUT_LSE), reps=3)
             wide = [_wide(x, lib, window, w) for w in (8, 16)]
+            reg = float("nan")
+            if attention_sm75.has_register_prefill(lib):
+                reg = _time(
+                    lambda: _run(
+                        attention_sm75.rel_attention_sm75, x, 1, False, window, OUT_LSE,
+                        lib=lib, registers=True,
+                    ),  # fmt: skip
+                    reps=3,
+                )
             name = "full layer" if window == 0 else "window 1024"
             print(
                 f"  ending at {seq:5d} tokens, {name:11s}: Triton {old / 1e3:8.1f} ms, "
                 f"tensor cores {new / 1e3:7.1f} ms, 8 warps {wide[0] / 1e3:7.1f} ms, "
-                f"16 warps {wide[1] / 1e3:7.1f} ms"
+                f"16 warps {wide[1] / 1e3:7.1f} ms, registers {reg / 1e3:7.1f} ms"
             )
 
 

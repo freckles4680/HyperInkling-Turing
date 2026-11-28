@@ -12,8 +12,9 @@ on: bf16, FP8, Triton tensor-core code, and more than 64 KB of shared memory per
 This fork runs the model in fp16 and replaces the kernels Triton cannot build well for
 Turing:
 
-- **Attention.** Prefill and long-context decode run on the fp16 tensor cores, in a CUDA
-  `wmma` kernel built outside vLLM (`kernels/sm75/`, `scripts/build-sm75-kernels.sh`).
+- **Attention.** Prefill and decode run on the fp16 tensor cores, in CUDA `mma.sync`
+  kernels built outside vLLM that keep each warp's rows in registers (`kernels/sm75/`,
+  `scripts/build-sm75-kernels.sh`).
 - **Linear layers at decode size.** INT8 linears of 1-8 rows (decode and verify) on the fp16
   tensor cores, in a CUDA `mma.sync` kernel (`kernels/sm75/w8_gemm.cu`); GEMVs that use no
   `tl.dot` for the rest, with tiles measured on a 2080 Ti (`gemv_sm75`, `gemv3_sm75`).
@@ -106,7 +107,7 @@ At 8k with a desktop running, a step takes ~28-31 ms here and, from upstream's f
 | attention projections | INT8 g128, quantized at load | 1-8 rows: CUDA tensor-core kernel (`kernels/sm75/w8_gemm.cu`); up to 64: dot-free Triton GEMV; above: dequantized blocks on cuBLAS |
 | LM head | INT8 g128, fp32 logits (shared with the drafter) | same |
 | token embeddings | INT8 g128, in pinned host RAM | lookup |
-| KV cache | FP8 E4M3, emulated in software (no FP8 hardware) | CUDA `wmma` attention on fp16 tensor cores (`kernels/sm75/`) |
+| KV cache | FP8 E4M3, emulated in software (no FP8 hardware) | CUDA `mma.sync` attention on fp16 tensor cores (`kernels/sm75/`) |
 | loop controllers, sconv taps, router | fp16 | dot-free GEMV / batched GEMV, cuBLAS above 64 rows |
 | DSpark drafter | fp16 layers on cuBLAS (INT4 on Ampere: Triton's INT4 took ~40 ms a step here); Markov fold INT8; KV FP8 | cuBLAS, W8 GEMV |
 | vision tower | fp16, on the GPU (or streamed from host RAM) | SDPA per image (FlashAttention 2 needs SM80) |

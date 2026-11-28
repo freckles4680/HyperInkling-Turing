@@ -91,6 +91,22 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   tiles along the tokens: 68 splits at one request and 5 tokens (34: 440 us, 85: 547 us,
   past a whole wave). 8 tokens run two tiles that each read the KV (594 us against 364):
   a block of two warps sharing the loads is the next step for k=7 verifies.
+- **Turing, prefill attention on a register kernel too** (`rel_prefill_kernel`), not the
+  phased wmma one: at 90k context the phased kernel was 69% of a prefill (747 of 1090 ms
+  per 1000 tokens, ~7 TFLOPS against cuBLAS's ~45 on this card). Each warp keeps its 16
+  rows' Q, S, P and O in registers (m16n8k8, online softmax, as in decode); a block's 4
+  warps share K and V, decoded to fp16 once per iteration into shared memory, XOR-swizzled
+  by key and read with `ldmatrix` (`.trans` for V), the next iteration's bytes loaded into
+  registers meanwhile. A 2048-token chunk: full layer at 90k 327 -> 67 ms (33 TFLOPS),
+  window layer 5.0 -> 1.2 ms. Tiles every row sees whole skip the mask; full layers use
+  64 keys an iteration, window layers 32 with their relative logits read before the
+  products (the other way round each costs the other kind 4-15%: registers).
+  Teacher-forced KL is the right check here (scoring is prefill) and repeats bit for bit,
+  so any change in summation order shows: old against new kernel median 5e-4 (short
+  corpus) and 1e-3 (two 24k-token documents), mean 0.004 and 0.078. Triton's attention is
+  as far from either (old 0.0039 / 0.0808 mean, new 0.0038 / 0.0773): this model turns
+  attention rounding at 1e-4 into that much KL through its loops and expert routing, and the
+  new kernel is the closer one to Triton per row (2e-4 against 4.5e-4 on live inputs).
 - **Marlin for the experts**: the best MoE W4A16 kernel available here; at decode it reads
   ~900 GB/s.
 - **The sconv conv-state cache holds only each step's tail** (`SconvStateManager`): the

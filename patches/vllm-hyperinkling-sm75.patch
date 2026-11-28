@@ -1,4 +1,4 @@
-From c6de95e94bebc56ad4c75e3f3614c49cec195e41 Mon Sep 17 00:00:00 2001
+From 9c8f7c48df79d1f34d9903d67e001826c3687cfe Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -144,6 +144,14 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
 - Full-layer decode partials on sm75 on rel_decode_kernel too (8 one-warp blocks
   per SM, register_full_splits); HYPERINKLING_SM75_REG_FULL=0 keeps the phased
   kernel. 2080 Ti, 90k keys, 5 tokens: 1281 -> 364 us a launch.
+- Prefill attention on sm75 on rel_prefill_kernel of the same library
+  (rel_attention_sm75(registers=True) in MODE_OUT_LSE): each warp keeps its 16 rows'
+  Q, S, P and O in registers on mma.sync m16n8k8 with an online softmax, a block's 4
+  warps share K and V decoded once into shared memory and read with ldmatrix;
+  register_prefill_shape picks 64 keys an iteration for full layers, 32 for window
+  ones (HYPERINKLING_SM75_PREFILL_SHAPE to measure others).
+  HYPERINKLING_SM75_REG_PREFILL=0 keeps the phased kernel. 2080 Ti, a 2048-token
+  chunk: full layer at 90k tokens 327 -> 67 ms, window layer 5.0 -> 1.2 ms.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -154,15 +162,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/envs.py                                  |   6 +
  vllm/models/inkling/nvidia/ops/sconv.py       |  10 +-
  vllm/models/inkling/nvidia/sconv_swa_attn.py  | 147 +++++-
- vllm/models/inkling2/nvidia/attention.py      |  74 ++-
- vllm/models/inkling2/nvidia/dspark.py         | 197 ++++++--
- vllm/models/inkling2/nvidia/loop.py           |  54 ++-
+ vllm/models/inkling2/nvidia/attention.py      |  78 ++-
+ vllm/models/inkling2/nvidia/dspark.py         | 197 +++++--
+ vllm/models/inkling2/nvidia/loop.py           |  54 +-
  vllm/models/inkling2/nvidia/model.py          | 119 ++++-
- vllm/models/inkling2/nvidia/moe.py            | 110 ++++-
+ vllm/models/inkling2/nvidia/moe.py            | 110 +++-
  vllm/models/inkling2/nvidia/ops/__init__.py   |  72 +++
  vllm/models/inkling2/nvidia/ops/activation.py |  17 +-
  vllm/models/inkling2/nvidia/ops/attention.py  |  68 ++-
- .../inkling2/nvidia/ops/attention_sm75.py     | 399 +++++++++++++++
+ .../inkling2/nvidia/ops/attention_sm75.py     | 492 ++++++++++++++++++
  .../inkling2/nvidia/ops/attention_sm90.py     |  37 +-
  vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++
  vllm/models/inkling2/nvidia/ops/conv_mix.py   |   2 +-
@@ -170,15 +178,15 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/e4m3.py       |  10 +
  vllm/models/inkling2/nvidia/ops/linear.py     |  22 +-
  vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 ++++++++
- vllm/models/inkling2/nvidia/ops/linear_w8.py  | 456 ++++++++++++++++++
+ vllm/models/inkling2/nvidia/ops/linear_w8.py  | 456 ++++++++++++++++
  .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
  vllm/models/inkling2/nvidia/ops/lookup.py     | 233 +++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
- vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 +++++++++++
+ vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 ++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/moe_sm90.py   |  13 +-
  vllm/models/inkling2/nvidia/ops/sconv.py      |   3 +-
- vllm/models/inkling2/nvidia/ops/vision.py     |  55 ++-
+ vllm/models/inkling2/nvidia/ops/vision.py     |  55 +-
  vllm/models/inkling2/nvidia/sconv.py          |   3 +-
  vllm/models/inkling2/nvidia/vision.py         |  46 +-
  vllm/models/inkling2/processing.py            |  50 +-
@@ -188,10 +196,10 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/core/kv_cache_manager.py              |   3 +
  vllm/v1/core/sched/scheduler.py               |  38 +-
  vllm/v1/core/single_type_kv_cache_manager.py  |   4 +
- vllm/v1/engine/core.py                        |  84 ++++
+ vllm/v1/engine/core.py                        |  84 +++
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 130 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
- 44 files changed, 3209 insertions(+), 193 deletions(-)
+ 44 files changed, 3306 insertions(+), 193 deletions(-)
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
@@ -556,7 +564,7 @@ index 47285b1129..a4c88286eb 100644
 +            hit_alignment_tokens=vllm_config.cache_config.block_size,
          )
 diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
-index d1fdc61364..3b9a708548 100644
+index d1fdc61364..31dfe198cc 100644
 --- a/vllm/models/inkling2/nvidia/attention.py
 +++ b/vllm/models/inkling2/nvidia/attention.py
 @@ -3,6 +3,7 @@
@@ -679,7 +687,7 @@ index d1fdc61364..3b9a708548 100644
          out = linear(output, self.wo_ud.weight, out)
          add_linear_lora(self.wo_ud, out, output)
          return out
-@@ -615,6 +652,35 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -615,6 +652,39 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          if num_decodes:
              cu_seqlens_q = cu_seqlens_q - num_decode_tokens
          key_cache, value_cache = self._split_kv_cache(kv_cache)
@@ -692,7 +700,8 @@ index d1fdc61364..3b9a708548 100644
 +            cu_seqlens_q,
 +            partial=False,
 +        ):
-+            # HyperInkling, Turing: prefill on the fp16 tensor cores.
++            # HyperInkling, Turing: prefill on the fp16 tensor cores, in
++            # registers (`rel_prefill_kernel`) where the rows are aligned.
 +            attention_sm75.rel_attention_sm75(
 +                q[:nt],
 +                key_cache,
@@ -708,6 +717,9 @@ index d1fdc61364..3b9a708548 100644
 +                window=self.sliding_window if self.is_local else 0,
 +                num_splits=1,
 +                mode=attention_sm75.MODE_OUT_LSE,
++                registers=attention_sm75.register_prefill_takes(
++                    q, key_cache, value_cache, out, rel_logits
++                ),
 +            )
 +            out[nt:].zero_()
 +            lse[:, nt:].zero_()
@@ -1880,10 +1892,10 @@ index c8bc213285..e28a1b380e 100644
      )
 diff --git a/vllm/models/inkling2/nvidia/ops/attention_sm75.py b/vllm/models/inkling2/nvidia/ops/attention_sm75.py
 new file mode 100644
-index 0000000000..eb16f992fe
+index 0000000000..fd502a7752
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/attention_sm75.py
-@@ -0,0 +1,399 @@
+@@ -0,0 +1,492 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HyperInkling, Turing (sm75): relative-bias paged attention on the fp16
@@ -1979,7 +1991,74 @@ index 0000000000..eb16f992fe
 +            ctypes.c_int,
 +            ctypes.c_void_p,
 +        ]
++    if hasattr(lib, "hi_sm75_rel_prefill_abi") and lib.hi_sm75_rel_prefill_abi() == 1:
++        lib.hi_sm75_rel_prefill.restype = ctypes.c_int
++        lib.hi_sm75_rel_prefill.argtypes = [
++            ctypes.POINTER(_Args),
++            ctypes.c_int,
++            ctypes.c_int,
++            ctypes.c_int,
++            ctypes.c_int,
++            ctypes.c_void_p,
++        ]
 +    return lib
++
++
++def has_register_prefill(lib: ctypes.CDLL | None = None) -> bool:
++    """Whether the library has `rel_prefill_kernel` (prefill in registers)."""
++    lib = lib or _library()
++    return lib is not None and hasattr(lib, "hi_sm75_rel_prefill_abi")
++
++
++@functools.cache
++def register_prefill_on(num_heads: int, num_kv_heads: int) -> bool:
++    """Whether prefill attention runs on `rel_prefill_kernel`
++    (HYPERINKLING_SM75_REG_PREFILL=0: the phased kernel, to compare)."""
++    return (
++        os.environ.get("HYPERINKLING_SM75_REG_PREFILL") != "0"
++        and has_register_prefill()
++        and takes_heads(num_heads, num_kv_heads)
++    )
++
++
++def register_prefill_shape(window: int) -> tuple[int, int]:
++    """`(warps, keys)` of a `rel_prefill_kernel` block: warps of 16 rows and
++    keys an iteration (HYPERINKLING_SM75_PREFILL_SHAPE=<warps>x<keys>, to
++    measure others: 4 or 8 warps, 32 or 64 keys). A 2048-token chunk on a
++    2080 Ti, full layer at 90k tokens: 66.8 ms with 4x64, 68.2 8x64, 69.3 4x32,
++    75.0 8x32; sliding-window layer (`window` > 0): 1.18 ms 4x32, 1.21 4x64,
++    1.26 8x64, 1.35 8x32."""
++    forced = os.environ.get("HYPERINKLING_SM75_PREFILL_SHAPE")
++    if forced:
++        warps, keys = (int(part) for part in forced.split("x"))
++        return warps, keys
++    return (4, 32) if window > 0 else (4, 64)
++
++
++def register_prefill_takes(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    out: torch.Tensor,
++    rel_logits: torch.Tensor | None,
++) -> bool:
++    """`register_prefill_on` and the kernel's aligned rows: 16 bytes of the
++    cache, 4 of Q and of the relative logits, 8 of the output."""
++    return (
++        register_prefill_on(q.shape[1], key_cache.shape[2])
++        and q.data_ptr() % 4 == 0
++        and q.stride(0) % 2 == 0
++        and key_cache.data_ptr() % 16 == 0
++        and value_cache.data_ptr() % 16 == 0
++        and all(stride % 16 == 0 for stride in key_cache.stride()[:3])
++        and out.data_ptr() % 8 == 0
++        and out.stride(0) % 2 == 0
++        and out.stride(1) % 2 == 0
++        and (
++            rel_logits is None
++            or (rel_logits.data_ptr() % 4 == 0 and rel_logits.stride(0) % 2 == 0)
++        )
++    )
 +
 +
 +def has_register_decode(lib: ctypes.CDLL | None = None) -> bool:
@@ -2175,6 +2254,7 @@ index 0000000000..eb16f992fe
 +    lib: ctypes.CDLL | None = None,
 +    warps: int | None = None,
 +    registers: bool = False,
++    keys: int | None = None,
 +) -> None:
 +    """`ops.attention_sm90.rel_attention` in MODE_PARTIAL (fp32 `out`
 +    `(S, T, H, D)` and log2 `lse` `(S, T, H)` partials) or MODE_OUT_LSE (fp32
@@ -2184,7 +2264,10 @@ index 0000000000..eb16f992fe
 +    that take a request's tokens (decode), `prefill_warps` for prefill. `lib`
 +    and `warps` are for tests (a CPU build of the kernel takes CPU tensors).
 +    `registers`: MODE_PARTIAL on `rel_decode_kernel` (one-warp blocks of 16
-+    rows that keep Q, S, P and O in registers; 16-byte aligned rows)."""
++    rows that keep Q, S, P and O in registers; 16-byte aligned rows), MODE_OUT_LSE
++    on `rel_prefill_kernel` (the same in registers, K and V shared by `warps`
++    warps, `keys` an iteration: `register_prefill_shape` by default;
++    `register_prefill_takes`' alignments)."""
 +    lib = lib or _library()
 +    assert lib is not None
 +    num_tokens, num_heads, head_dim = q.shape
@@ -2219,6 +2302,11 @@ index 0000000000..eb16f992fe
 +        assert rel_logits.stride(1) == rel_logits.shape[2]
 +        assert rel_logits.stride(2) == 1
 +        rel = rel_logits
++    if registers and mode == MODE_OUT_LSE:
++        shape = register_prefill_shape(window)
++        warps = warps or shape[0]
++        keys = keys or shape[1]
++        assert warps in (4, 8) and keys in (32, 64)
 +    if warps is None:
 +        if mode == MODE_PARTIAL:
 +            warps = decode_warps(max_query_len, group)
@@ -2260,6 +2348,23 @@ index 0000000000..eb16f992fe
 +        mode=mode,
 +    )
 +    stream = torch.cuda.current_stream(q.device).cuda_stream if q.is_cuda else 0
++    if registers and mode == MODE_OUT_LSE:
++        assert q.data_ptr() % 4 == 0 and q.stride(0) % 2 == 0
++        assert key_cache.data_ptr() % 16 == 0 and value_cache.data_ptr() % 16 == 0
++        assert all(stride % 16 == 0 for stride in key_cache.stride()[:3])
++        assert out.data_ptr() % 8 == 0 and out.stride(0) % 2 == 0 and out.stride(1) % 2 == 0
++        assert rel.data_ptr() % 4 == 0 and rel.stride(0) % 2 == 0
++        error = lib.hi_sm75_rel_prefill(
++            ctypes.byref(args),
++            cache_seqlens.shape[0],
++            -(-max_query_len // tokens_per_block),
++            warps,
++            keys,
++            ctypes.c_void_p(stream),
++        )
++        if error:
++            raise RuntimeError(f"hi_sm75_rel_prefill: CUDA error {error}")
++        return
 +    if registers:
 +        assert mode == MODE_PARTIAL and q.data_ptr() % 16 == 0 and q.stride(0) % 8 == 0
 +        assert key_cache.data_ptr() % 16 == 0 and value_cache.data_ptr() % 16 == 0
