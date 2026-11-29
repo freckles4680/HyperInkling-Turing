@@ -1,4 +1,4 @@
-From a72a2c5ea1d020ed01b6ff56a14e4e8ac743924b Mon Sep 17 00:00:00 2001
+From c0bac3fb47ded1b1fa3aaf5cc7117770728715bc Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -191,6 +191,11 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   gives it), where the Triton GEMV took 18.7 ms of a 50 ms step at 6 requests.
   2.0-2.7x at 12-64 rows. 2080 Ti, bench/spec_bench.py, 6 requests: DSpark
   177 -> 219 tok/s, DFlash2 213 -> 281. HYPERINKLING_SM75_W8_TC_ROWS=8: as before.
+- Turing, drafters: HYPERINKLING_DRAFT_W8=1 (start.sh's default there) loads the
+  DSpark and DFlash2 draft layers' linears as INT8 (W8Linear) instead of fp16 on
+  cuBLAS: on the mma.sync W8 kernels, ~9k tokens of KV back each (DFlash2 85.5k ->
+  94.8k, DSpark 109.9k -> 119.1k). 2080 Ti, 6 requests: DFlash2 281 -> 310 tok/s,
+  DSpark 219 -> 227.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -205,7 +210,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling/nvidia/ops/sconv.py       |  10 +-
  vllm/models/inkling/nvidia/sconv_swa_attn.py  | 147 +++++-
  vllm/models/inkling2/nvidia/attention.py      |  78 ++-
- vllm/models/inkling2/nvidia/dspark.py         | 261 +++++++--
+ vllm/models/inkling2/nvidia/dspark.py         | 269 ++++++++--
  vllm/models/inkling2/nvidia/loop.py           |  54 +-
  vllm/models/inkling2/nvidia/model.py          | 119 ++++-
  vllm/models/inkling2/nvidia/moe.py            | 110 +++-
@@ -234,7 +239,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/vision.py         |  46 +-
  vllm/models/inkling2/processing.py            |  50 +-
  vllm/models/inkling2/quant_config.py          |  20 +-
- vllm/models/inkling2/speculator.py            | 207 +++++++-
+ vllm/models/inkling2/speculator.py            | 236 ++++++++-
  vllm/models/inkling2/speculator_config.py     | 103 +++-
  vllm/v1/core/kv_cache_manager.py              |   3 +
  vllm/v1/core/sched/scheduler.py               |  38 +-
@@ -243,7 +248,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
  .../gpu/spec_decode/speculator_config.py      |  53 +-
- 49 files changed, 4259 insertions(+), 218 deletions(-)
+ 49 files changed, 4296 insertions(+), 218 deletions(-)
  create mode 100644 tests/models/inkling2/test_dflash2.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
@@ -1096,7 +1101,7 @@ index d1fdc61364..31dfe198cc 100644
              rel_attention(
                  q[:nt],
 diff --git a/vllm/models/inkling2/nvidia/dspark.py b/vllm/models/inkling2/nvidia/dspark.py
-index 6e1755a18b..2e160da983 100644
+index 6e1755a18b..044d9f26be 100644
 --- a/vllm/models/inkling2/nvidia/dspark.py
 +++ b/vllm/models/inkling2/nvidia/dspark.py
 @@ -5,6 +5,7 @@ through a small dense transformer over DFlare-mixed target-feature K/V, then a
@@ -1529,7 +1534,7 @@ index 6e1755a18b..2e160da983 100644
              if weight.dtype != param.dtype:
                  raise ValueError(f"{name}: expected {param.dtype}, got {weight.dtype}")
              if shard is None:
-@@ -586,4 +744,33 @@ class Inkling2DSparkModel(nn.Module):
+@@ -586,4 +744,41 @@ class Inkling2DSparkModel(nn.Module):
              else:
                  param.weight_loader(param, weight, shard)
              loaded.add(name)
@@ -1538,13 +1543,21 @@ index 6e1755a18b..2e160da983 100644
 +
 +    def _hyperinkling_w4(self) -> None:
 +        """HyperInkling: the draft layers' linears as int4 g128 (round to
-+        nearest) behind HYPERINKLING_DRAFT_W4=1, and the Markov embedding in
++        nearest) behind HYPERINKLING_DRAFT_W4=1, or as INT8 behind
++        HYPERINKLING_DRAFT_W8=1 (Turing: half the fp16 bytes, on the target's
++        `mma.sync` W8 kernels), and the Markov embedding in
 +        host RAM behind HYPERINKLING_EMBED_UVA=1. Draft weights only change
 +        which drafts are proposed; the target verifies every one."""
 +        from .ops.linear_w4 import W4Linear
++        from .ops.linear_w8 import W8Linear
 +
++        if os.environ.get("HYPERINKLING_DRAFT_W4") != "1":
++            W4Linear = W8Linear  # noqa: N806
 +        for layer in self.model.layers:
-+            if os.environ.get("HYPERINKLING_DRAFT_W4") != "1":
++            if (
++                os.environ.get("HYPERINKLING_DRAFT_W4") != "1"
++                and os.environ.get("HYPERINKLING_DRAFT_W8") != "1"
++            ):
 +                break
 +            attn, mlp = layer.self_attn, layer.mlp
 +            for module in (
@@ -5557,7 +5570,7 @@ index af504ebc6a..64894431fd 100644
 +            return "int4"
 +        return "mxfp8" if self.is_mxfp8_layer(layer_id) else "nvfp4"
 diff --git a/vllm/models/inkling2/speculator.py b/vllm/models/inkling2/speculator.py
-index 6beae2b0d5..8e1e672b66 100644
+index 6beae2b0d5..530dc93db3 100644
 --- a/vllm/models/inkling2/speculator.py
 +++ b/vllm/models/inkling2/speculator.py
 @@ -1,12 +1,16 @@
@@ -5604,7 +5617,7 @@ index 6beae2b0d5..8e1e672b66 100644
  
      def draft_logits_spec(self, vllm_config: VllmConfig) -> tuple[torch.dtype, float]:
          # Draft base logits come from a bf16 GEMM, unlike the target's fp32 head.
-@@ -75,3 +88,191 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
+@@ -75,3 +88,220 @@ class Inkling2DSparkSpeculator(DSparkSpeculator):
                  logits = self.model.markov_logits(base_logits[:, i], bias)
                  prev = self._sample_logits(logits, idx_map[:, i], sample_pos[:, i], i)
              self.draft_tokens[:num_reqs, i] = prev
@@ -5686,14 +5699,21 @@ index 6beae2b0d5..8e1e672b66 100644
 +
 +        if use_fp16():
 +            _widen_residual(model.model)
-+        if os.environ.get("HYPERINKLING_DRAFT_W4") == "1":
++        quant = (
++            _W4Apply
++            if os.environ.get("HYPERINKLING_DRAFT_W4") == "1"
++            else _W8Apply
++            if os.environ.get("HYPERINKLING_DRAFT_W8") == "1"
++            else None
++        )
++        if quant is not None:
 +            draft = model.model
 +            for layer in draft.layers:
 +                attn, mlp = layer.self_attn, layer.mlp
 +                for linear in (attn.qkv_proj, attn.o_proj, mlp.gate_up_proj):
-+                    _W4Apply.install(linear)
-+                _W4Apply.install(mlp.down_proj)
-+            _W4Apply.install(draft.fc)
++                    quant.install(linear)
++                quant.install(mlp.down_proj)
++            quant.install(draft.fc)
 +            torch.cuda.empty_cache()
 +        return model
 +
@@ -5775,6 +5795,28 @@ index 6beae2b0d5..8e1e672b66 100644
 +        )
 +        # Chosen for the impl it was built with (fp8 queries for an fp8 cache).
 +        attn.query_quant = None
++
++
++class _W8Apply:
++    """HyperInkling: a draft linear's quant method as INT8 with a scale per 128
++    inputs (`W8Linear`): half the fp16 weight's bytes, and on Turing the draft's
++    8 rows go through the `mma.sync` kernel of the target's own INT8 linears."""
++
++    def __init__(self, weight: torch.Tensor) -> None:
++        from .nvidia.ops.linear_w8 import W8Linear
++
++        self.w8 = W8Linear(weight)
++
++    @classmethod
++    def install(cls, linear: nn.Module) -> None:
++        linear.quant_method = cls(linear.weight.data)
++        linear.weight.data = linear.weight.data.new_empty((0,))
++
++    def apply(
++        self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
++    ) -> torch.Tensor:
++        y = self.w8(x.reshape(-1, x.shape[-1])).view(*x.shape[:-1], -1)
++        return y if bias is None else y + bias
 +
 +
 +class _W4Apply:

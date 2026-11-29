@@ -51,13 +51,14 @@ Key mechanisms of the port (spread across several files):
 - `HYPERINKLING_CAPTURE_DIR` enables the MoE input/routing capture hook used by GPTQ.
 - DSpark speculative decoding (on by default, `SPEC`): the block drafter always drafts 7;
   `SPEC_K` sets how many the target verifies per batch size (vLLM dynamic speculative
-  decoding). Drafter layers and Markov fold INT4 (`ops/linear_w4.py`), base logits from the
+  decoding). Drafter layers and Markov fold INT4 (`ops/linear_w4.py`; on Turing the layers INT8 on
+  the W8 `mma.sync` kernels, `HYPERINKLING_DRAFT_W8`, both drafters), base logits from the
   shared INT8 head, draft KV FP8 through a KV-write-only FlashAttention impl (`dspark.py`).
   Online verify length (`HYPERINKLING_SPEC_ADAPTIVE`, default 2,4,7):
   `vllm/v1/spec_decode/dynamic/adaptive_k.py`. Context lookup drafts (`HYPERINKLING_LOOKUP`,
   default on): `ops/lookup.py`.
 - DFlash2 drafter (`SPEC=dflash2`, `models/Inkling-2-Mini-DFlash2`; DSpark stays the default,
-  it fits ~25k more tokens): `Inkling2DFlash2Speculator` (`speculator.py`), attention through
+  it fits ~24k more tokens): `Inkling2DFlash2Speculator` (`speculator.py`), attention through
   `BlockDraftImpl` (`dspark.py`). On the fp16 path its residual stream runs in fp32
   (`_widen_residual`): it passes fp16's range, and in fp16 the drafts turn to NaN silently.
 - Images over the profiled page are scaled down in `processing.py` (`fit_to_budget`);

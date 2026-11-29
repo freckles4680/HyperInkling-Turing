@@ -33,9 +33,11 @@ GPU_CC=${GPU_CC:-$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/d
 if [ "$GPU_CC" = 7.5 ]; then
 	export HYPERINKLING_FP16=1
 	# Triton has no tensor-core MMA on sm75: the drafter's INT4 Triton linears took
-	# ~40 ms a step on a 2080 Ti. fp16 weights on cuBLAS instead (~0.4 GB more), and
-	# the Markov fold in INT8 on the dot-free GEMV (half the bytes of fp16).
+	# ~40 ms a step on a 2080 Ti. INT8 instead, on the target's mma.sync W8 kernels
+	# (HYPERINKLING_DRAFT_W8=0: fp16 on cuBLAS, ~9k tokens of context less and slower),
+	# and the Markov fold in INT8 on the dot-free GEMV (half the bytes of fp16).
 	: "${HYPERINKLING_DRAFT_W4:=0}" "${HYPERINKLING_DSPARK_FOLD:=w8}"
+	export HYPERINKLING_DRAFT_W8=${HYPERINKLING_DRAFT_W8:-1}
 	# Attention on the fp16 tensor cores, when scripts/build-sm75-kernels.sh has built
 	# it (HYPERINKLING_SM75_LIB= for the Triton kernel: 74% of an 8k prefill and
 	# ~43 ms of a decode step at 90k tokens on a 2080 Ti).

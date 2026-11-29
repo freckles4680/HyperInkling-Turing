@@ -175,9 +175,10 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
     (`scripts/setup-vllm.sh` stops if a force-push removed it). #69165 hit a sampler-warmup
     OOM at `max_num_seqs` 256: keep the wizard's cap.
 
-- **DFlash2 follow-ups** (NOTES "DFlash2"): retune the verify lengths for it (a fixed 7 beat
-  2,4,7 on code and structured output); INT8 draft linears on the `mma.sync` W8 path to win
-  back about half of the ~25k tokens of KV its fp16 weights cost; then decide the default.
+- **DFlash2 follow-ups** (NOTES "DFlash2"): its verify lengths could not be told apart on
+  speed (NOTES "Turing: decode step"); 4,7 would free ~4k tokens. The default drafter is
+  still to decide: with INT8 draft linears DFlash2 holds 94.8k tokens against DSpark's
+  119.1k and is faster everywhere measured.
 
 - **Turing tensor-core GEMMs** (NOTES "Turing: prefill experts"): the expert kernel is at
   61 of the card's 93 TFLOPS on full tasks. Left: tasks of 256 rows on 128 columns for the

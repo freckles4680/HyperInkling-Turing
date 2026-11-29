@@ -226,6 +226,13 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   aggregate (2.53 -> 3.45 tokens a step). `context_bench.sh`, one request: 8k 103 -> 127 tok/s,
   87k 108 -> 116. It costs KV: 84.5k tokens against 109.9k at 8 slots, 110k against 136k at
   one (the fp16 drafter is ~0.75 GB), which is why DSpark stays the default.
+- **INT8 drafters on Turing** (2026-11-29, `HYPERINKLING_DRAFT_W8`, default on there): both
+  drafters' linears as INT8 on the target's `mma.sync` W8 kernels (their 8 rows a request
+  fit the 1-8 row kernel, six requests' the 9-64 row one). ~9k tokens of context each:
+  DFlash2 85.5k -> 94.8k, DSpark 109.9k -> 119.1k at 8 slots. `spec_bench.py` at
+  temperature 0, 6 requests: DFlash2 281 -> 310 tok/s, DSpark 219 -> 227; one request
+  DFlash2 117/153/212/103/145 -> 120/152/212/113/149 (chat, code, structured, prose, doc),
+  DSpark 86/119/174/83/109 -> 92/135/177/87/118. Tokens a step unchanged.
 - **Not retuned**: `HYPERINKLING_SPEC_ADAPTIVE=2,4,7` was chosen for DSpark; a fixed 7 was
   faster on code, structured output and quoting (208 against 193 tok/s on JSON).
 
