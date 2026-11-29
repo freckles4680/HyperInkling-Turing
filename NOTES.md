@@ -288,6 +288,19 @@ could not be told apart on speed; 4,7 holds one CUDA graph less (~4k tokens of c
 
 ## Gotchas met
 
+- **Stray `!` in sampled output (fixed 2026-11-29)**: with the context lookup on and a
+  temperature above 0, DSpark answers carried a `!` (token id 0) where none belonged
+  (`in_quotes! = False`): 10 of 64 code answers at temperature 0.6. `_point_mass_kernel`
+  (`ops/lookup.py`) filled a lookup draft's row of the draft-logits cache with -inf and then
+  stored 0.0 at the token; in Triton the scalar store and the other warps' fills are not
+  ordered, so now and then the row stayed all -inf. The rejection sampler rejects such a
+  draft (its log q is NaN) and resamples from a residual that is -inf everywhere: argmax
+  0. Temperature 0 never showed it (greedy verification does not read the row), which is
+  why no earlier check did: every quality run here was greedy. One store an element now
+  (`tests/test_lookup_point_mass.py` fails on the old kernel). Any kernel that writes a
+  default and then one element must do it in one store. The same file serves upstream's
+  sm86 build.
+
 - **Padding rows broke the sconv tile skip** (upstream code): above 256 tokens `_sconv_kernel`
   skips the cache loads of a tile unless its last row's request starts within W-1 rows, and
   padding rows had `query_start = 0`. A padded batch whose real tokens end mid-tile lost
