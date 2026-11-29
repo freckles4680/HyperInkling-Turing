@@ -1,4 +1,4 @@
-From f6dbcf673c007ce2a438c12cb80a24557573674c Mon Sep 17 00:00:00 2001
+From 9a9a3c33b7ca6bd68ed362c5138f2394c03f8263 Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -176,6 +176,15 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   tok/s, code 124 -> 135, structured 169 -> 193, prose 80 -> 103, 6 requests
   169 -> 215 aggregate; 8k context 25.35 -> 25.33 ms a step at 2.60 -> 3.22 tokens,
   87k 28.06 -> 26.41 ms at 3.03 -> 3.07. The fp16 drafter costs ~25k tokens of KV.
+- Turing, prefill experts: from 1024 tokens a step (HYPERINKLING_SM75_MOE_MIN) the
+  two expert GEMMs run on kernels/sm75/moe_int4.cu (ops/moe_int4_sm75.py), from
+  Marlin's own tensors: up to 128 rows of an expert a task, the weights
+  dequantized once for them into shared memory, an expert's last task sized to
+  its rows (64, 96, 128) and its last rows up to 48 left to Marlin in blocks of
+  16-48 (plan on the host, hi_sm75_moe_plan). 61 TFLOPS on full tasks against
+  Marlin's 44 (the card's mma.sync rate with fp16 accumulators is 93); fp16
+  accumulators as Marlin's. 2080 Ti, one request: 8k prefill 2,886 -> 3,268
+  tok/s, 90k 2,168 -> 2,378. HYPERINKLING_SM75_MOE=0 keeps Marlin.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -209,7 +218,8 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
  vllm/models/inkling2/nvidia/ops/lookup.py     | 284 ++++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
- vllm/models/inkling2/nvidia/ops/moe_marlin.py | 274 ++++++++++
+ .../inkling2/nvidia/ops/moe_int4_sm75.py      | 202 +++++++
+ vllm/models/inkling2/nvidia/ops/moe_marlin.py | 321 ++++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/moe_sm90.py   |  13 +-
  vllm/models/inkling2/nvidia/ops/sconv.py      |  24 +-
@@ -227,13 +237,14 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
  .../gpu/spec_decode/speculator_config.py      |  53 +-
- 48 files changed, 4007 insertions(+), 218 deletions(-)
+ 49 files changed, 4256 insertions(+), 218 deletions(-)
  create mode 100644 tests/models/inkling2/test_dflash2.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w4.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/linear_w8.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/lookup.py
+ create mode 100644 vllm/models/inkling2/nvidia/ops/moe_int4_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/moe_marlin.py
  create mode 100644 vllm/v1/spec_decode/dynamic/adaptive_k.py
 
@@ -4475,12 +4486,220 @@ index 3df661741e..51385aef23 100644
      if num_tokens:
          _blend_rms_norm_kernel[(num_streams, num_tokens)](
              dest,
+diff --git a/vllm/models/inkling2/nvidia/ops/moe_int4_sm75.py b/vllm/models/inkling2/nvidia/ops/moe_int4_sm75.py
+new file mode 100644
+index 0000000000..107b14903d
+--- /dev/null
++++ b/vllm/models/inkling2/nvidia/ops/moe_int4_sm75.py
+@@ -0,0 +1,202 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""HyperInkling, Turing (sm75): the routed experts' INT4 GEMMs at prefill sizes
++on `kernels/sm75/moe_int4.cu`, from Marlin's own tensors.
++
++Marlin MoE pads each expert's rows to a block of up to 64 and dequantizes every
++weight tile per 64 rows; this kernel takes up to 128 rows of an expert a block,
++dequantizes once for them, and sizes each expert's last task to its rows; last
++rows too few to pay for a task, and decode-size batches, stay on Marlin
++(`moe_marlin.py`).
++"""
++
++import ctypes
++import functools
++import os
++from collections.abc import Callable
++
++import torch
++
++from vllm.logger import init_logger
++
++logger = init_logger(__name__)
++
++# The kernel's task sizes: (rows, 16-row blocks a warp, row groups).
++SIZES = ((64, 4, 1), (96, 3, 2), (128, 4, 2))
++# An expert's last rows, when at most this many, go to Marlin in blocks of 16,
++# 32 or 48: a small task costs this kernel almost a full one (it dequantizes
++# the same weights).
++TAIL_MAX = 48
++TAIL_BLOCKS = (16, 32, 48)
++# The kernel's fp16 sums run over this many k before they are added (in fp16);
++# 0: over all of k (see the kernel's notes on numerics).
++SEGMENT_K = int(os.environ.get("HYPERINKLING_SM75_MOE_SEGMENT", "0"))
++
++
++class _Args(ctypes.Structure):
++    _fields_ = [
++        ("a", ctypes.c_void_p),
++        ("q", ctypes.c_void_p),
++        ("s", ctypes.c_void_p),
++        ("z", ctypes.c_void_p),
++        ("c", ctypes.c_void_p),
++        ("tmp", ctypes.c_void_p),
++        ("tasks", ctypes.c_void_p),
++        ("ids", ctypes.c_void_p),
++        ("q_stride", ctypes.c_int64),
++        ("s_stride", ctypes.c_int64),
++        ("z_stride", ctypes.c_int64),
++        ("k", ctypes.c_int32),
++        ("n", ctypes.c_int32),
++        ("ntasks", ctypes.c_int32),
++        ("top_k", ctypes.c_int32),
++        ("segment_k", ctypes.c_int32),
++    ]
++
++
++def load_library(path: str) -> ctypes.CDLL | None:
++    """The expert kernel of an sm75 library, or None (an older build)."""
++    lib = ctypes.CDLL(path)
++    if not hasattr(lib, "hi_sm75_moe_int4_abi") or lib.hi_sm75_moe_int4_abi() != 4:
++        return None
++    lib.hi_sm75_moe_int4.restype = ctypes.c_int
++    lib.hi_sm75_moe_int4.argtypes = [
++        ctypes.POINTER(_Args),
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.c_void_p,
++    ]
++    lib.hi_sm75_moe_plan.restype = ctypes.c_int
++    lib.hi_sm75_moe_plan.argtypes = [
++        ctypes.c_void_p,
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.c_int,
++        ctypes.c_void_p,
++        ctypes.POINTER(ctypes.c_int32 * 19),
++    ]
++    return lib
++
++
++@functools.cache
++def library() -> ctypes.CDLL | None:
++    """HYPERINKLING_SM75_LIB's expert kernel; HYPERINKLING_SM75_MOE=0 keeps
++    Marlin at every size (to compare)."""
++    path = os.environ.get("HYPERINKLING_SM75_LIB", "")
++    if not path or os.environ.get("HYPERINKLING_SM75_MOE") == "0":
++        return None
++    lib = load_library(path)
++    if lib is None:
++        logger.warning(
++            "HyperInkling: %s has no expert kernel: run "
++            "scripts/build-sm75-kernels.sh again (prefill experts stay on Marlin)",
++            path,
++        )
++    else:
++        logger.info("HyperInkling: sm75 prefill experts on tensor cores")
++    return lib
++
++
++@functools.cache
++def _host_buffer(ints: int) -> torch.Tensor:
++    return torch.empty(ints, dtype=torch.int32, pin_memory=True)
++
++
++class Plan:
++    """The rows of one routing, sorted by expert and cut into tasks (on the
++    host: `hi_sm75_moe_plan`, one copy each way).
++
++    `order`: int32 flat positions of `ids` (token * topk + slot) with a local
++    expert, sorted by expert, ascending inside one. `tasks`: int32 (expert,
++    first entry of `order`, rows) triples grouped by size; `counts`: tasks per
++    size of `SIZES`. `tails`: per Marlin block size with any block, `(block,
++    (sorted_ids, expert_ids, num_tokens_post_pad))` for the experts' last rows
++    (`TAIL_MAX`), a `moe_align_block_size` result restricted to them.
++    """
++
++    def __init__(self, lib: ctypes.CDLL, ids: torch.Tensor, num_experts: int) -> None:
++        rows = ids.numel()
++        host_ids = ids.reshape(-1).to("cpu", torch.int32).contiguous()
++        buffer = _host_buffer(2 * rows + 100 * num_experts + 16)
++        meta = (ctypes.c_int32 * 19)()
++        error = lib.hi_sm75_moe_plan(
++            host_ids.data_ptr(), rows, num_experts, TAIL_MAX, buffer.data_ptr(),
++            ctypes.byref(meta),
++        )  # fmt: skip
++        if error:
++            raise RuntimeError(f"hi_sm75_moe_plan: error {error}")
++        plan = buffer[: meta[18]].to(ids.device)
++        self.counts = list(meta[0:3])
++        self.order = plan[: meta[17]]
++        self.tasks = plan[meta[7] : meta[7] + 3 * sum(self.counts)]
++        self.tails = [
++            (
++                block,
++                (
++                    plan[meta[8 + i] : meta[11 + i]],
++                    plan[meta[11 + i] : meta[14 + i]],
++                    plan[meta[14 + i] : meta[14 + i] + 1],
++                ),
++            )
++            for i, block in enumerate(TAIL_BLOCKS)
++            if meta[3 + i]
++        ]
++
++
++def takes(x: torch.Tensor, weight: torch.Tensor, size_n: int, size_k: int) -> bool:
++    """Whether `gemm` takes these tensors: fp16, 16-byte aligned rows, an
++    output of whole 256-column blocks and 128-wide groups."""
++    return (
++        x.dtype == torch.float16
++        and x.is_contiguous()
++        and x.data_ptr() % 16 == 0
++        and size_k % 128 == 0
++        and size_n % 256 == 0
++        and weight.dtype == torch.int32
++    )
++
++
++def gemm(
++    lib: ctypes.CDLL,
++    x: torch.Tensor,
++    out: torch.Tensor,
++    weight: torch.Tensor,
++    scale: torch.Tensor,
++    zeros: torch.Tensor,
++    plan: Plan,
++    top_k: int,
++    marlin: Callable[[tuple[torch.Tensor, torch.Tensor, torch.Tensor], int], object],
++) -> torch.Tensor:
++    """`out[r] = x[r // top_k] @ W[expert of r]` for the local rows `r` of the
++    routing of `plan`, the others left unset: its tasks here, its tails through
++    `marlin(alignment, block_m)` (the same GEMM on Marlin MoE). `weight`, `scale`, `zeros`: Marlin's (`_repack_int4`)."""
++    size_k, size_n = x.shape[1], out.shape[1]
++    assert takes(x, weight, size_n, size_k) and out.dtype == torch.float16
++    assert out.is_contiguous() and scale.dtype == torch.float16
++    stream = torch.cuda.current_stream(x.device).cuda_stream
++    # The kernel's scratch between segments of k (as large as the tasks' output).
++    blocks = size_n // 256
++    scratch = [count * blocks * 2048 * mb * rw for (_, mb, rw), count in zip(SIZES, plan.counts)]
++    segmented = 0 < SEGMENT_K < size_k
++    tmp = torch.empty(sum(scratch) if segmented else 0, dtype=torch.int32, device=x.device)
++    done = used = 0
++    for (_, mb, rw), count, ints in zip(SIZES, plan.counts, scratch):
++        if not count:
++            continue
++        args = _Args(
++            a=x.data_ptr(), q=weight.data_ptr(), s=scale.data_ptr(),
++            z=zeros.data_ptr(), c=out.data_ptr(),
++            tmp=tmp.data_ptr() + used * 4 if tmp.numel() else None,
++            tasks=plan.tasks.data_ptr() + done * 12, ids=plan.order.data_ptr(),
++            q_stride=weight[0].numel(), s_stride=scale[0].numel(),
++            z_stride=zeros[0].numel(), k=size_k, n=size_n, ntasks=count,
++            top_k=top_k, segment_k=SEGMENT_K,
++        )  # fmt: skip
++        error = lib.hi_sm75_moe_int4(ctypes.byref(args), mb, rw, ctypes.c_void_p(stream))
++        if error:
++            raise RuntimeError(f"hi_sm75_moe_int4: error {error}")
++        done += count
++        used += ints
++    for block, alignment in plan.tails:
++        marlin(alignment, block)
++    return out
 diff --git a/vllm/models/inkling2/nvidia/ops/moe_marlin.py b/vllm/models/inkling2/nvidia/ops/moe_marlin.py
 new file mode 100644
-index 0000000000..b8dd7f6851
+index 0000000000..9216d716ad
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/moe_marlin.py
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,321 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Inkling2 routed experts on Ampere (SM8x): Marlin MoE GEMMs (bf16
@@ -4524,12 +4743,17 @@ index 0000000000..b8dd7f6851
 +from vllm.scalar_type import scalar_types
 +from vllm.triton_utils import tl, triton
 +
-+from . import act_dtype
++from . import act_dtype, moe_int4_sm75
 +from .moe_sm90 import swiglu
 +
 +ExpertFormat = Literal["nvfp4", "mxfp8", "int4"]
 +INT4_GROUP = 128
 +# `moe_align_block_size` places an expert's rows in atomic order, different at every call.
++# Turing: from this many tokens a step the GEMMs run on kernels/sm75/moe_int4.cu
++# (on a 2080 Ti against Marlin: 1.15-1.2x at 1024 tokens, 1.2-1.4x at 2048, even
++# at 768, where most experts have too few rows for one of its tasks).
++_SM75_MIN_TOKENS = int(os.environ.get("HYPERINKLING_SM75_MOE_MIN", "1024"))
++
 +# A row's result depends on its Marlin block, so the rows are put in ascending order.
 +_MOE_ORDER = os.environ.get("HYPERINKLING_MOE_ORDER", "1") == "1"
 +
@@ -4717,6 +4941,42 @@ index 0000000000..b8dd7f6851
 +            is_zp_float=False,
 +        )
 +
++    def _prefill_sm75(
++        self,
++        lib,
++        x: torch.Tensor,
++        ids: torch.Tensor,
++        weights: torch.Tensor,
++        src2dst: torch.Tensor,
++        gate_cap: float,
++        up_cap: float,
++    ) -> torch.Tensor:
++        """`__call__` on Turing's prefill kernel (`moe_int4_sm75`): each expert's
++        rows in tasks of up to 128, its last few rows in Marlin blocks."""
++        tokens, topk = ids.shape
++        rows = tokens * topk
++        plan = moe_int4_sm75.Plan(lib, ids, self.num_experts)
++        topk_weights = weights.view(tokens, topk)
++        n13 = 2 * self.intermediate_size
++        gate_up = torch.empty((rows, n13), dtype=x.dtype, device=x.device)
++        moe_int4_sm75.gemm(
++            lib, x, gate_up, self.w13, self.s13, self.z13, plan, topk,
++            lambda alignment, block_m: self._gemm(
++                x, gate_up, self.w13, self.s13, None, self.z13, alignment,
++                topk_weights, block_m, topk, tokens, n13, self.hidden_size,
++            ),
++        )  # fmt: skip
++        activated = swiglu(gate_up, weights, src2dst, gate_cap, up_cap)
++        del gate_up
++        down = torch.empty((rows, self.hidden_size), dtype=x.dtype, device=x.device)
++        return moe_int4_sm75.gemm(
++            lib, activated, down, self.w2, self.s2, self.z2, plan, 1,
++            lambda alignment, block_m: self._gemm(
++                activated, down, self.w2, self.s2, None, self.z2, alignment,
++                topk_weights, block_m, 1, rows, self.hidden_size, self.intermediate_size,
++            ),
++        )  # fmt: skip
++
 +    def __call__(
 +        self,
 +        x: torch.Tensor,
@@ -4731,6 +4991,12 @@ index 0000000000..b8dd7f6851
 +        `ids` (`select_experts`); the other rows are left unset."""
 +        tokens, topk = ids.shape
 +        rows = tokens * topk
++        if tokens >= _SM75_MIN_TOKENS and self.z13 is not None:
++            lib = moe_int4_sm75.library()
++            if lib is not None and moe_int4_sm75.takes(
++                x, self.w13, 2 * self.intermediate_size, self.hidden_size
++            ):
++                return self._prefill_sm75(lib, x, ids, weights, src2dst, gate_cap, up_cap)
 +        valid_rows = math.ceil(rows * self.num_experts / num_global_experts)
 +        block_m = self._block_m(valid_rows)
 +        alignment = moe_align_block_size(

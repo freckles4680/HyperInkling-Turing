@@ -179,6 +179,13 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
   2,4,7 on code and structured output); INT8 draft linears on the `mma.sync` W8 path to win
   back about half of the ~25k tokens of KV its fp16 weights cost; then decide the default.
 
+- **Turing tensor-core GEMMs** (NOTES "Turing: prefill experts"): the expert kernel is at
+  61 of the card's 93 TFLOPS on full tasks. Left: tasks of 256 rows on 128 columns for the
+  experts with that many rows (halves the dequantization per row); the scale and zero
+  point words are rebuilt every 32 k; the W8 prefill linears are on cuBLAS at the fp32
+  rate (46 TFLOPS, 21% of an 8k prefill), where an fp16-accumulate kernel of the same
+  design could reach ~70 (a numerics change: ask first).
+
 ## To consider
 
 56. **A server-side brake on reasoning loops** [NS]: vLLM has `repetition_detection` (per

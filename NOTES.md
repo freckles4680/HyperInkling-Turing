@@ -229,6 +229,39 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
 - **Not retuned**: `HYPERINKLING_SPEC_ADAPTIVE=2,4,7` was chosen for DSpark; a fixed 7 was
   faster on code, structured output and quoting (208 against 193 tok/s on JSON).
 
+## Turing: prefill experts (`kernels/sm75/moe_int4.cu`)
+
+Measured on the 2080 Ti (2026-11-29), and what the kernel is built on:
+
+- vLLM's sm75 Marlin already accumulates in fp16 (`use_fp16_accum`): there is no
+  fp32 -> fp16 lever to pull. A probe (ones times 1.0625 over k = 2304) returns 2424
+  for 2448.
+- `mma.sync` m16n8k8 runs at 93 TFLOPS with fp16 accumulators and 47 with fp32. cuBLAS
+  fp16 GEMM sits at the fp32 rate (46); Marlin MoE at 44 on full 64-row blocks, 37 on
+  real rows (it pads each expert's rows to a block: 23% at a 2048-token step).
+- A warp is bound to one of the SM's four tensor units: one warp gives 22 TFLOPS, four
+  88, six 71 (two units serve two warps and the others idle). Blocks need a multiple of
+  four warps with equal work.
+- Next to `mma.sync`, an integer instruction costs about 1/8 of one, an fp16 multiply or
+  subtract about 1/3, a float -> half conversion the same; fp32 arithmetic and half ->
+  float are free. So the INT4 dequantization (two fp16 ops a pair of weights) is the cost
+  to share out: per warp in registers, the kernel stops at 53 TFLOPS.
+- A block whose warps all stage at once (global loads, `__syncthreads`) idles its SM:
+  one block of 8 warps an SM gave 41 TFLOPS, two blocks (under 32 KB of shared memory and
+  128 registers each) 59-61. `-maxrregcount=128` is part of the build: at 136 registers
+  the same kernel runs at 40.
+- Summing all of k in fp16 is 2.5e-3 from fp64 at k = 2304 (Marlin 1.8e-3); segments of
+  576 give 1.3e-3 but each boundary writes and reads back the sums (+10% a boundary,
+  memory bandwidth). On two 24k-token documents the three settings are as far from each
+  other as from Marlin (mean KL 0.075-0.079, median 1e-3, the floor of any summation
+  change in this model), so the default is no segments (`HYPERINKLING_SM75_MOE_SEGMENT`).
+- A task of few rows costs almost a full one (same dequantization), so an expert's last
+  rows up to 48 stay on Marlin in blocks of 16-48, and steps under 1024 tokens entirely.
+
+One request, DSpark: 8k prefill 2,886 -> 3,268 tok/s, 90k 2,168 -> 2,378. Quality battery
+with the kernel from 512 tokens: GSM8K 0.975, tool calls 0.595, DocVQA 0.936 (Marlin 0.965,
+0.605, 0.936; noise 1-3 points).
+
 ## Gotchas met
 
 - **Padding rows broke the sconv tile skip** (upstream code): above 256 tokens `_sconv_kernel`

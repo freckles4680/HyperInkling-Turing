@@ -78,6 +78,10 @@ Key mechanisms of the port (spread across several files):
   what the CPU build tests (`kernels/sm75/`,
   `scripts/build-sm75-kernels.sh` -> `venv/hyperinkling_sm75.so`, `ops/attention_sm75.py`;
   it also compiles for the CPU, `tests/test_sm75_attention.py`).
+  Prefill experts (steps of 1024 tokens or more, `HYPERINKLING_SM75_MOE`): the INT4 GEMMs
+  on `kernels/sm75/moe_int4.cu` from Marlin's own tensors (`ops/moe_int4_sm75.py`,
+  `tests/test_sm75_moe_int4.py`); it must be built with `-maxrregcount=128` (the script
+  does). What limits a tensor-core kernel on this card: NOTES.md "Turing: prefill experts".
 - The small loop kernels carry the reference numerics (fixed summation orders, no FMA
   contraction): any fusion must be checked bitwise against the unfused path.
 
