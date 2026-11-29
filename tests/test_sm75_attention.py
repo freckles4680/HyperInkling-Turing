@@ -171,6 +171,19 @@ def _device(x):
     return {name: value.cuda() for name, value in x.items()}
 
 
+def _launches_sixteen(lib):
+    """Whether this build's phased kernel launches 16 warps a block (one empty block, as
+    `attention_sm75._launches_sixteen`): at about 210 registers a thread an SM holds 9, so
+    the default build answers CUDA error 701."""
+    import ctypes
+
+    empty = torch.zeros(2, dtype=torch.int32, device="cuda")
+    args = attention_sm75._Args(
+        cu_seqlens_q=empty.data_ptr(), num_splits=1, num_kv_heads=1, group=1
+    )
+    return lib.hi_sm75_rel_attention(ctypes.byref(args), 1, 1, 16, None) == 0
+
+
 @pytest.mark.parametrize("heads,case", HEADS, ids=str)
 def test_device(heads, case):
     if not LIB.exists():
@@ -184,6 +197,8 @@ def test_device(heads, case):
     want = _triton(x, splits, draft, window, mode)
     _compare(want, _sm75(x, splits, draft, lib, window, mode), mode)
     for warps in (8, 16) if mode == OUT_LSE else ():  # the larger prefill blocks
+        if warps == 16 and not _launches_sixteen(lib):
+            continue  # only from a FLAGS=-maxrregcount=128 build (prefill_warps)
         _compare(want, _sm75(x, splits, draft, lib, window, mode, warps=warps), mode)
 
 
