@@ -154,6 +154,9 @@ Benchmarks and quality (all need a running server):
   asserts run it), tool calls, multi-turn tool use over a database, and repository fixes
   with tools. `--temperature`, `--reasoning-effort`; run it at a temperature above 0 too:
   greedy checks cannot see a sampling bug (NOTES.md "Gotchas met", the stray `!`).
+- `evals/sampling_check.py [--port] [--temperature 0.6]`: stray token id 0 (`!`) in sampled
+  code answers, exit 1 on any. Run it with each drafter after a change to drafting,
+  verification or sampling: nothing greedy exercises the rejection sampler's residual.
 - `bench/extract_bench.py`: document extraction on public data (shared Italian system
   prompt, 1-3 DocVQA pages, JSON or summary), closed loop with `metrics_window.py` alongside.
 - `bench/greedy_ref.py save|compare`, `bench/copy_test.py`: output and acceptance checks.
