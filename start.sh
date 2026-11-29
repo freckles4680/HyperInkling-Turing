@@ -61,16 +61,26 @@ SERVED_ALIASES=${SERVED_ALIASES:-local}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 MAX_SEQS=${MAX_SEQS:-8}
-# Speculative decoding: dspark (the checkpoint's own drafter, on unless SPEC=off),
-# dflash2 (the incoai/Inkling-2-Mini-DFlash2 drafter, in DFLASH2_MODEL: a 2048-token
-# window where DSpark's global layer sees the whole context) or off. Both block
-# drafters always draft 7 tokens; SPEC_K says how many of them the target
-# verifies, by batch size: [first, last, k] ranges. k=4 for
+# Speculative decoding: dflash2 (the incoai/Inkling-2-Mini-DFlash2 drafter, in
+# DFLASH2_MODEL: a 2048-token window), dspark (the checkpoint's own drafter, whose global
+# layer sees the whole context) or off. Unset: dflash2 when its checkpoint is there,
+# else dspark. On the 2080 Ti DFlash2 is the faster one on everything measured (chat
+# 87 -> 125 tok/s, 6 requests 219 -> 299) and holds ~14k tokens less context (2 slots:
+# 123k against 137k). Both block drafters always draft 7 tokens; SPEC_K says how many of
+# them the target verifies, by batch size: [first, last, k] ranges. k=4 for
 # 1-2 requests, k=3 from 3 (bench/dspark_k_sweep.sh; a verify step touches ~6x the
 # experts of a plain step, so long windows only pay on predictable text).
-SPEC=${SPEC:-dspark}
-SPEC_K=${SPEC_K:-[[1,2,4],[3,8,3]]}
 DFLASH2_MODEL=${DFLASH2_MODEL:-$REPO/models/Inkling-2-Mini-DFlash2}
+if [ -z "${SPEC:-}" ]; then
+	if [ -f "$DFLASH2_MODEL/model.safetensors" ]; then
+		SPEC=dflash2
+	else
+		SPEC=dspark
+		echo "[start] no DFlash2 drafter in $DFLASH2_MODEL: drafting with DSpark (the faster" \
+			"one: hf download incoai/Inkling-2-Mini-DFlash2 --local-dir $DFLASH2_MODEL)" >&2
+	fi
+fi
+SPEC_K=${SPEC_K:-[[1,2,4],[3,8,3]]}
 if [ "$SPEC" = dflash2 ] && [ ! -f "$DFLASH2_MODEL/model.safetensors" ]; then
 	echo "[start] SPEC=dflash2 needs the drafter: hf download incoai/Inkling-2-Mini-DFlash2" \
 		"--local-dir $DFLASH2_MODEL (or SPEC=dspark)" >&2

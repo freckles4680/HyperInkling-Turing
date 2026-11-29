@@ -175,10 +175,15 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
     (`scripts/setup-vllm.sh` stops if a force-push removed it). #69165 hit a sampler-warmup
     OOM at `max_num_seqs` 256: keep the wizard's cap.
 
-- **DFlash2 follow-ups** (NOTES "DFlash2"): its verify lengths could not be told apart on
-  speed (NOTES "Turing: decode step"); 4,7 would free ~4k tokens. The default drafter is
-  still to decide: with INT8 draft linears DFlash2 holds 94.8k tokens against DSpark's
-  119.1k and is faster everywhere measured.
+- **DFlash2 follow-ups** (NOTES "DFlash2"): the default since 2026-11-29. Left: DFlash2
+  rows in `docs/memory_matrix.tsv` and a choice in the wizard (it offers DSpark or none);
+  headless figures for the README; why it holds ~14k tokens less than DSpark at two slots
+  when its INT8 weights are only ~0.2 GB larger.
+- **gpu-unlock on Turing** (github.com/Zagitta/gpu-unlock, experimental for RTX 20): this
+  card runs `mma.sync` with fp32 accumulators at 47 TFLOPS and with fp16 ones at 93; the
+  unlock is reported to lift the first. It would speed up what still accumulates in fp32:
+  the W8 prefill linears on cuBLAS (21% of an 8k prefill), the attention kernels, the W8
+  rows kernel. Not tried: a kernel module on the host, the owner's call.
 
 - **Turing tensor-core GEMMs** (NOTES "Turing: prefill experts"): the expert kernel is at
   61 of the card's 93 TFLOPS on full tasks. Left: tasks of 256 rows on 128 columns for the

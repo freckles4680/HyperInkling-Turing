@@ -45,19 +45,23 @@ export SERVED_NAME=${SERVED_NAME:-inkling-2-mini}
 # for several users; one request alone is fastest per user.
 export MAX_SEQS=${MAX_SEQS:-2}
 # Longest request in tokens (prompt + answer): 128k (131072). The boot fails at once if it
-# does not fit, rather than serving less. Measured with auto (everything the card holds
-# after warmup) at one slot: 145k tokens headless, 120k with a desktop on the card, so with
-# a desktop add NBT=1024 below (about 20k more). MAX_LEN=auto takes whatever fits.
+# does not fit, rather than serving less; MAX_LEN=auto takes whatever fits. What the card
+# holds at two slots with a desktop on it (2026-11-29; headless is about 25k more):
+#   DFlash2, async scheduling off (the settings here)   144k
+#   DFlash2, async scheduling on                        123k
+#   DFlash2, async on, NBT=1024                         153k
+#   DSpark, async on (SPEC=dspark)                      137k
 # What the running server took:
 #   curl -s http://127.0.0.1:8080/v1/models | grep -o '"max_model_len":[0-9]*'
-# For 128k with a desktop running (or with more slots), in order of what they cost:
-#   MAX_SEQS=1   one request at a time (not measured how much a second slot takes)
-#   NBT=1024     about 20k tokens more, prefill about 8% slower
-#   ASYNC=0      about 12k tokens more, decode 3-4% slower
-# (the last two were measured on a 3090 Ti, not on this card). A number here instead of
-# auto caps the length, and the boot fails if it does not fit: the way to be told at once
-# when a setting stopped it fitting.
+# A number here instead of auto caps the length, and the boot fails if it does not fit: the
+# way to be told at once when a setting stopped it fitting.
 export MAX_LEN=${MAX_LEN:-131072}
+# Async scheduling keeps two steps in flight, and each holds its share of the caches: about
+# 20k tokens of context. Off costs nothing measurable for one request (24.2 ms a step
+# either way, same prefill) and 2-6% of the total with six at once, so it is off here to
+# hold 128k with the DFlash2 drafter. ASYNC=1 for the last few percent with many users
+# (then MAX_LEN=auto, or NBT=1024 below: 30k more, prefill 13-17% slower).
+export ASYNC=${ASYNC:-0}
 # Share of the GPU's memory vLLM may use. 0.95 leaves room for a desktop; headless, 0.97
 # gives a little more context (not measured on this card: lower it again if the boot runs
 # out of memory).
@@ -72,9 +76,14 @@ export IMAGES=${IMAGES:-50}
 export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-0}
 
 # --- speed -----------------------------------------------------------------------------
-# Speculative decoding with the bundled DSpark drafter: 2 to 3.5 tokens per step in place of
-# one, same output distribution. "off" = plain decoding (to compare, or to debug).
-export SPEC=${SPEC:-dspark}
+# Speculative decoding: a small drafter proposes 7 tokens a step and the model keeps the
+# ones it would have produced, 2.5 to 5 tokens per step in place of one, same output
+# distribution. dflash2 = the DFlash2 drafter (models/Inkling-2-Mini-DFlash2; start.sh says
+# how to download it when it is missing): on this card chat 87 -> 125 tok/s, code 131 ->
+# 155, 6 requests 219 -> 299 against dspark, the checkpoint's own drafter, which holds
+# about 14k tokens more context (see MAX_LEN above). "off" = plain decoding (to compare,
+# or to debug).
+export SPEC=${SPEC:-dflash2}
 # Verify lengths the server picks from at each step, from what the text accepts and what a
 # step costs on this card. 2,4,7 suits mixed use. Empty = the fixed schedule SPEC_K
 # (4 drafts for 1-2 requests): steadier step times, for benchmarks.
@@ -82,8 +91,8 @@ export HYPERINKLING_SPEC_ADAPTIVE=${HYPERINKLING_SPEC_ADAPTIVE-2,4,7}
 # Drafts copied from the request's own context when the answer repeats it (quoting, code
 # edits). Lossless; 0 disables.
 export HYPERINKLING_LOOKUP=${HYPERINKLING_LOOKUP-1}
-# Prefill chunk in tokens. 2048 is the fastest prefill; 1024 frees about 20k tokens of
-# context.
+# Prefill chunk in tokens. 2048 is the fastest prefill; 1024 frees about 30k tokens of
+# context and prefills 13-17% slower.
 export NBT=${NBT:-2048}
 # The Turing tensor-core attention kernel (scripts/build-sm75-kernels.sh). start.sh finds
 # it at this path by itself; without it the server falls back to a kernel about 4x slower

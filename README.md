@@ -3,7 +3,8 @@
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Thinking Machines
 Lab, Apache-2.0) on one Turing GPU, with vLLM.** Built and measured on a modded RTX 2080 Ti
 with 22 GB. Text and images (document pages), tool calls, strict JSON output, up to ~145k
-tokens of context, and the model's own DSpark drafter for speculative decoding.
+tokens of context, and speculative decoding with the DFlash2 drafter (or the model's own
+DSpark).
 
 This is a fork of [Pento95/HyperInkling](https://github.com/Pento95/HyperInkling), which
 ports Inkling 2 Mini to one RTX 3090 / 3090 Ti (Ampere, sm86). Upstream vLLM runs the model
@@ -43,8 +44,25 @@ context (see below), so run headless when you can.
 
 ## Results on the 2080 Ti (22 GB, native Linux)
 
-One request, DSpark on, KV cache in 8 bits, default settings
-(`SPECS=dspark CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh`).
+**Current build (2026-11-29), a desktop running on the card**, defaults (DFlash2 drafter,
+KV cache in 8 bits). One request:
+`SPECS=dflash2 CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh`; by kind of
+text and six at once: `bench/spec_bench.py`, greedy.
+
+| | DFlash2 (default) | DSpark (`SPEC=dspark`) |
+|---|---|---|
+| decode step at 8k / 90k context | **24.3 / 25.7 ms** | 23.6 / 27.2 ms |
+| prefill at 8k / 90k context | 3,260 / 2,370 tok/s | **3,370-3,620 / 2,480-2,540 tok/s** (two runs) |
+| chat / code / structured / prose / doc, one request | **125 / 155 / 220 / 106 / 156 tok/s** | 87 / 131 / 179 / 84 / 115 tok/s |
+| six requests at once, total | **299 tok/s** | 219 tok/s |
+| longest request, two slots | 128k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
+
+A step costs about the same with either drafter; DFlash2 gets more tokens out of one (2.5
+to 5.4 against 1.5 to 4.5). Its prefill is 4 to 10% slower: the larger drafter reads the
+prompt too. The table below is the first build on this card (2026-11-26,
+DSpark), kept for its headless column, which has not been measured since: the step at 90k
+has gone from 39.7 ms to 25.7 with a desktop running, and 8k prefill from 2,250 tok/s to
+about 3,300.
 
 | | headless | desktop running on the card |
 |---|---|---|
@@ -103,13 +121,13 @@ At 8k with a desktop running, a step takes ~28-31 ms here and, from upstream's f
 | part | format | kernel on sm75 |
 |---|---|---|
 | activations | fp16 (Turing has no bf16); bf16 checkpoint tensors cast at load | |
-| routed experts (most of the weights) | INT4 g128 asymmetric (AWQ layout), GPTQ-calibrated | Marlin MoE, fp16 |
-| attention projections | INT8 g128, quantized at load | 1-8 rows: CUDA tensor-core kernel (`kernels/sm75/w8_gemm.cu`); up to 64: dot-free Triton GEMV; above: dequantized blocks on cuBLAS |
+| routed experts (most of the weights) | INT4 g128 asymmetric (AWQ layout), GPTQ-calibrated | Marlin MoE, fp16; prefill steps of 1024 tokens or more: `kernels/sm75/moe_int4.cu` on the same tensors |
+| attention projections | INT8 g128, quantized at load | 1-64 rows: CUDA tensor-core kernels (`kernels/sm75/w8_gemm.cu`); above: dequantized blocks on cuBLAS |
 | LM head | INT8 g128, fp32 logits (shared with the drafter) | same |
 | token embeddings | INT8 g128, in pinned host RAM | lookup |
 | KV cache | FP8 E4M3, emulated in software (no FP8 hardware) | CUDA `mma.sync` attention on fp16 tensor cores (`kernels/sm75/`) |
 | loop controllers, sconv taps, router | fp16 | dot-free GEMV / batched GEMV, cuBLAS above 64 rows |
-| DSpark drafter | fp16 layers on cuBLAS (INT4 on Ampere: Triton's INT4 took ~40 ms a step here); Markov fold INT8; KV FP8 | cuBLAS, W8 GEMV |
+| drafters (DFlash2, DSpark) | INT8 layers (INT4 on Ampere: Triton's INT4 took ~40 ms a step here); DFlash2's residual stream in fp32 (it passes fp16's range); DSpark's Markov fold INT8; KV FP8 | the W8 tensor-core kernels |
 | vision tower | fp16, on the GPU (or streamed from host RAM) | SDPA per image (FlashAttention 2 needs SM80) |
 
 The checkpoint is the same as upstream's
@@ -126,7 +144,11 @@ scripts/setup-vllm.sh                  # vllm/ = vLLM PR #69165 at patches/BASE 
 ARCH=7.5 scripts/build-vllm.sh         # into ./venv, sm75 only (30-60 min)
 scripts/build-sm75-kernels.sh          # venv/hyperinkling_sm75.so: Turing tensor-core attention (~1 min)
 hf download Pentium95/Inkling-2-Mini-W4A16-g128-gptq --local-dir models/Inkling-2-Mini-W4A16-g128-gptq
+hf download incoai/Inkling-2-Mini-DFlash2 --local-dir models/Inkling-2-Mini-DFlash2   # the default drafter (1 GB)
 ```
+
+Without the second download the server drafts with DSpark, the checkpoint's own drafter:
+slower on this card, about 14k tokens more context.
 
 Building vLLM needs a CUDA 13 `nvcc`. If the system has another toolkit, for example CUDA 12
 for llama.cpp, install CUDA 13 beside it without touching the system one, and pass it to the
@@ -164,7 +186,11 @@ and runs `./start.sh`, the launcher that lists every knob with its measurements.
 - **`API_KEY`** is empty, so anyone who can reach the port can use it. Set one
   (`openssl rand -hex 16`) on any network you do not fully trust.
 - **`MAX_SEQS=2`** is one chat plus the side requests front ends send (titles, tags), and
-  **`MAX_LEN=auto`** gives the longest request the card holds.
+  **`MAX_LEN=131072`** (128k) is the longest request: the boot fails at once if it does not
+  fit (`MAX_LEN=auto` takes whatever does).
+- **`REASONING_EFFORT=0.3`** is how long the model reasons when a request does not say
+  (its own default is 0.9, which costs twice the tokens and now and then never stops
+  reasoning); a client's own `reasoning_effort` wins.
 
 Open the port in the firewall for the LAN (`sudo firewall-cmd --add-port=8080/tcp --permanent
 && sudo firewall-cmd --reload` on Fedora). Point Open WebUI, Unsloth Studio or any OpenAI
@@ -211,6 +237,8 @@ scripts/turing-report.sh <name>        # GPU state, kernel tests, prefill/decode
 SPECS=dspark CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh <name>   # the results table
 STEPS="system quality" scripts/turing-report.sh quality    # GSM8K, tool calls, DocVQA on their own server
 venv/bin/python bench/spec_bench.py 8080 256               # draft acceptance per kind of text
+evals/agentic_bench.sh <name>                              # code, tool calls, multi-turn tool use, repository fixes (95 tasks)
+venv/bin/python evals/sampling_check.py --port 8080        # stray tokens in sampled output (temperature 0.6)
 venv/bin/python bench/sm75_w8_gemv.py                      # W8 GEMV tiles on this card (no server)
 python3 bench/sm75_compile.py                              # every Turing kernel compiled offline, no GPU
 ```
