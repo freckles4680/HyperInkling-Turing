@@ -69,8 +69,8 @@ Key mechanisms of the port (spread across several files):
   checks every kernel offline (no GPU). `HYPERINKLING_FP16_CHECK=1` logs the residual
   stream's fp16 headroom. Bring-up on the card: `docs/turing-bringup.md`.
   Triton emits no tensor-core MMA for sm75 (`tl.dot` runs on FMA): decode-size linears go
-  through the dot-free GEMV (`ops/linear_w8.py`, `gemv_sm75`), except the INT8 ones of 1-8
-  rows (verify), which run on a CUDA `mma.sync` kernel (`kernels/sm75/w8_gemm.cu`,
+  through the dot-free GEMV (`ops/linear_w8.py`, `gemv_sm75`), except the INT8 ones of 1-64
+  rows (verify, of one request or several), which run on CUDA `mma.sync` kernels (`kernels/sm75/w8_gemm.cu`,
   `w8_tc_sm75`, `tests/test_sm75_w8.py`); attention through CUDA `mma.sync` kernels outside
   the vLLM build that keep a warp's rows in registers: `rel_decode_kernel` (split decode
   partials) and `rel_prefill_kernel` (prefill, K and V shared by the block), with

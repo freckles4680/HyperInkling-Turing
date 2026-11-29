@@ -262,6 +262,23 @@ One request, DSpark: 8k prefill 2,886 -> 3,268 tok/s, 90k 2,168 -> 2,378. Qualit
 with the kernel from 512 tokens: GSM8K 0.975, tool calls 0.595, DocVQA 0.936 (Marlin 0.965,
 0.605, 0.936; noise 1-3 points).
 
+## Turing: decode step, what is left (2026-11-29)
+
+Kernel time of one decode step, torch profiler, DFlash2. One request at 8k (25.0 ms): Marlin
+experts 10.1, INT8 linears and LM head 6.7, draft linears (fp16, cuBLAS) 1.9, attention 1.8,
+about 600 launches of small kernels 3.5; 1.9 ms outside kernels. Two thirds of the step is
+reading ~10 GB of weights at the card's memory bandwidth: only fewer bytes help there
+(INT8 draft linears; lower precision in the target is a numerics change).
+
+Six requests (50 ms a step): the INT8 linears were 18.7 ms on the Triton GEMV, since the
+tensor-core kernel stopped at 8 rows; `w8_gemm_rows_kernel` takes 9-64 rows (6 requests:
+DSpark 177 -> 219 tok/s, DFlash2 213 -> 281; quality battery at 6 jobs 0.965 / 0.625 /
+0.927). Marlin is the other 18 ms there.
+
+Verify lengths for DFlash2: the adaptive policy's own runs differ by more than its
+candidates do (code 135 and 164 tok/s on two runs of 2,4,7), so 4,7 / 3,5,7 / a fixed 7
+could not be told apart on speed; 4,7 holds one CUDA graph less (~4k tokens of context).
+
 ## Gotchas met
 
 - **Padding rows broke the sconv tile skip** (upstream code): above 256 tokens `_sconv_kernel`

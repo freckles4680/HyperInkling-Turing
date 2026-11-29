@@ -1,4 +1,4 @@
-From 9a9a3c33b7ca6bd68ed362c5138f2394c03f8263 Mon Sep 17 00:00:00 2001
+From a72a2c5ea1d020ed01b6ff56a14e4e8ac743924b Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -185,6 +185,12 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
   Marlin's 44 (the card's mma.sync rate with fp16 accumulators is 93); fp16
   accumulators as Marlin's. 2080 Ti, one request: 8k prefill 2,886 -> 3,268
   tok/s, 90k 2,168 -> 2,378. HYPERINKLING_SM75_MOE=0 keeps Marlin.
+- Turing, verify steps of several requests: the INT8 linears of 9-64 rows on
+  tensor cores too (w8_gemm_rows_kernel in kernels/sm75/w8_gemm.cu: the 1-8 row
+  kernel with the rows in groups of 8, each row bit for bit what that kernel
+  gives it), where the Triton GEMV took 18.7 ms of a 50 ms step at 6 requests.
+  2.0-2.7x at 12-64 rows. 2080 Ti, bench/spec_bench.py, 6 requests: DSpark
+  177 -> 219 tok/s, DFlash2 213 -> 281. HYPERINKLING_SM75_W8_TC_ROWS=8: as before.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -199,7 +205,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling/nvidia/ops/sconv.py       |  10 +-
  vllm/models/inkling/nvidia/sconv_swa_attn.py  | 147 +++++-
  vllm/models/inkling2/nvidia/attention.py      |  78 ++-
- vllm/models/inkling2/nvidia/dspark.py         | 261 ++++++++--
+ vllm/models/inkling2/nvidia/dspark.py         | 261 +++++++--
  vllm/models/inkling2/nvidia/loop.py           |  54 +-
  vllm/models/inkling2/nvidia/model.py          | 119 ++++-
  vllm/models/inkling2/nvidia/moe.py            | 110 +++-
@@ -210,11 +216,11 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../inkling2/nvidia/ops/attention_sm90.py     |  37 +-
  vllm/models/inkling2/nvidia/ops/bgemv.py      | 183 +++++++
  vllm/models/inkling2/nvidia/ops/conv_mix.py   |   2 +-
- vllm/models/inkling2/nvidia/ops/dspark.py     |  87 +++-
+ vllm/models/inkling2/nvidia/ops/dspark.py     |  87 ++-
  vllm/models/inkling2/nvidia/ops/e4m3.py       |  10 +
  vllm/models/inkling2/nvidia/ops/linear.py     |  22 +-
  vllm/models/inkling2/nvidia/ops/linear_w4.py  | 210 ++++++++
- vllm/models/inkling2/nvidia/ops/linear_w8.py  | 493 ++++++++++++++++++
+ vllm/models/inkling2/nvidia/ops/linear_w8.py  | 496 ++++++++++++++++++
  .../inkling2/nvidia/ops/ll_gemm_sm120.py      |  25 +-
  vllm/models/inkling2/nvidia/ops/lookup.py     | 284 ++++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
@@ -237,7 +243,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
  .../gpu/spec_decode/speculator_config.py      |  53 +-
- 49 files changed, 4256 insertions(+), 218 deletions(-)
+ 49 files changed, 4259 insertions(+), 218 deletions(-)
  create mode 100644 tests/models/inkling2/test_dflash2.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
@@ -3570,10 +3576,10 @@ index 0000000000..8bcd77f4da
 +        return w4_matmul(x.contiguous(), self.packed, self.scale, self.zero, out)
 diff --git a/vllm/models/inkling2/nvidia/ops/linear_w8.py b/vllm/models/inkling2/nvidia/ops/linear_w8.py
 new file mode 100644
-index 0000000000..4c1ff69a06
+index 0000000000..f01e34186e
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/linear_w8.py
-@@ -0,0 +1,493 @@
+@@ -0,0 +1,496 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""HyperInkling W8A16 linears: bf16 weights quantized at load time to int8
@@ -3737,8 +3743,9 @@ index 0000000000..4c1ff69a06
 +
 +_NO_SEGMENT = 1 << 30  # C1, C2 past any column: every column takes X's first M rows
 +
-+# Turing: up to this many rows on the tensor-core kernel (kernels/sm75/w8_gemm.cu).
-+SM75_TC_MAX_M = 8
++# Turing: up to this many rows on the tensor-core kernels (kernels/sm75/w8_gemm.cu;
++# 8: only the 1-8 row one, the Triton GEMV above, as before, to compare).
++SM75_TC_MAX_M = int(os.environ.get("HYPERINKLING_SM75_W8_TC_ROWS", "64"))
 +
 +
 +class _W8Args(ctypes.Structure):
@@ -3765,7 +3772,7 @@ index 0000000000..4c1ff69a06
 +def load_tc_library(path: str) -> ctypes.CDLL | None:
 +    """The W8 tensor-core kernel of an sm75 library, or None (an older build)."""
 +    lib = ctypes.CDLL(path)
-+    if not hasattr(lib, "hi_sm75_w8_abi") or lib.hi_sm75_w8_abi() != 1:
++    if not hasattr(lib, "hi_sm75_w8_abi") or lib.hi_sm75_w8_abi() != 2:
 +        return None
 +    lib.hi_sm75_w8_gemm.restype = ctypes.c_int
 +    lib.hi_sm75_w8_gemm.argtypes = [ctypes.POINTER(_W8Args), ctypes.c_int, ctypes.c_void_p]
@@ -3794,7 +3801,7 @@ index 0000000000..4c1ff69a06
 +
 +
 +def _tc_takes(x, q, scale, out, m) -> bool:
-+    """Whether `w8_tc_sm75` takes this call: fp16 rows (2-8, or 1 on matrices
++    """Whether `w8_tc_sm75` takes this call: fp16 rows (2-64, or 1 on matrices
 +    below 4096 outputs, where the GEMV is slower; on larger ones they tie),
 +    16-byte aligned rows."""
 +    n = q.shape[0]
@@ -3818,7 +3825,9 @@ index 0000000000..4c1ff69a06
 +    `c1` from `x3[:m]`, up to `c2` from `x3[m:2m]`, the rest from `x3[2m:]`
 +    (`c1 = c2 = N`: all from `x3[:m]`). A block's warps split the weight's K:
 +    8 on the large matrices, 4 below 4096 outputs. On a 2080 Ti at 5-8 rows
-+    (L2-cold): qkvr 69 -> 41 us, wo 37 -> 18, the LM head 1630 -> 840."""
++    (L2-cold): qkvr 69 -> 41 us, wo 37 -> 18, the LM head 1630 -> 840; at 30
++    rows (six requests' verify step, `w8_gemm_rows_kernel`): 254 -> 97, 100 ->
++    38, 6460 -> 2140. A row's bits do not depend on the rows beside it."""
 +    lib = lib or _tc_library()
 +    n, k = q.shape
 +    assert k % GROUP == 0 and 1 <= m <= SM75_TC_MAX_M and 0 <= c1 <= c2 <= n

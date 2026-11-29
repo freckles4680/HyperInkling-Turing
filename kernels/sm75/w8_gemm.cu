@@ -1,5 +1,6 @@
 // HyperInkling, Turing (sm75): the INT8 W8A16 linears (ops/linear_w8.py) at decode and
-// verify size (1-8 rows) on the fp16 tensor cores. Triton emits no tensor-core MMA for
+// verify size (1-8 rows, and 9-64 for several requests: `w8_gemm_rows_kernel`, at the
+// end) on the fp16 tensor cores. Triton emits no tensor-core MMA for
 // sm75, so `_w8_gemv_kernel` does every multiply-add on the FMA units: at 5-8 rows
 // (a verify step) it is compute bound at ~270 GB/s of the card's ~600.
 //
@@ -24,6 +25,7 @@
 //
 //   scripts/build-sm75-kernels.sh        # with rel_attention.cu, venv/hyperinkling_sm75.so
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 #include <stdint.h>
 
 struct W8Args {
@@ -127,13 +129,109 @@ __global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_kernel(W8Args a) {
   }
 }
 
+// 9-64 rows (a verify step of several requests): the same tile, weight operand, scales
+// and warp split, with the rows in TG groups of 8 as TG N sides. A group of 128 inputs
+// converts its weights once and runs TG * 16 mmas; each row group has its own fp32 sums,
+// so a row's result is the 1-8 row kernel's for that row (same operations, same order).
+// 2080 Ti against the Triton GEMV, L2-cold: 2.0-2.7x at 12-64 rows (qkvr at 30 rows
+// 254 -> 97 us, the LM head 6.5 -> 2.1 ms). From 40 rows the rows of x, read again by
+// every 16-channel tile, are the limit (one block an SM at 138+ registers): staging them
+// in shared memory for several tiles is what is left.
+template <int TG>
+__global__ void __launch_bounds__(MAX_WARPS * 32) w8_gemm_rows_kernel(W8Args a) {
+  __shared__ float red[MAX_WARPS - 1][32][4 * TG];
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, warps = blockDim.x >> 5;
+  const int g = lane >> 2, t = lane & 3;
+  int tile = blockIdx.x, seg = 0, lo = 0, hi = a.c1;
+  if (tile >= a.tiles2) {
+    seg = 2, tile -= a.tiles2, lo = a.c2, hi = a.n;
+  } else if (tile >= a.tiles1) {
+    seg = 1, tile -= a.tiles1, lo = a.c1, hi = a.c2;
+  }
+  const int ch0 = lo + tile * 16;
+  const int chA = min(ch0 + g, hi - 1), chB = min(ch0 + g + 8, hi - 1);
+  const int8_t* wA = a.w + (int64_t)chA * a.stride_w + t * 32;
+  const int8_t* wB = a.w + (int64_t)chB * a.stride_w + t * 32;
+  const __half* x0 = (const __half*)a.x + (int64_t)(seg * a.m) * a.stride_x + t * 32;
+  const uint16_t* sA = a.s + (int64_t)chA * a.stride_s;
+  const uint16_t* sB = a.s + (int64_t)chB * a.stride_s;
+
+  float acc[TG][4];
+#pragma unroll
+  for (int tg = 0; tg < TG; tg++) acc[tg][0] = acc[tg][1] = acc[tg][2] = acc[tg][3] = 0.f;
+  const int groups = a.k / GROUP;
+  for (int grp = warp; grp < groups; grp += warps) {
+    const int k0 = grp * GROUP;
+    uint4 wa0 = __ldg((const uint4*)(wA + k0)), wa1 = __ldg((const uint4*)(wA + k0 + 16));
+    uint4 wb0 = __ldg((const uint4*)(wB + k0)), wb1 = __ldg((const uint4*)(wB + k0 + 16));
+    const float scA = bf16_to_float(__ldg(sA + grp)), scB = bf16_to_float(__ldg(sB + grp));
+    const uint32_t wa[8] = {wa0.x, wa0.y, wa0.z, wa0.w, wa1.x, wa1.y, wa1.z, wa1.w};
+    const uint32_t wb[8] = {wb0.x, wb0.y, wb0.z, wb0.w, wb1.x, wb1.y, wb1.z, wb1.w};
+    uint32_t ha[16], hb[16];
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const uint32_t ua = wa[i] ^ 0x80808080u, ub = wb[i] ^ 0x80808080u;
+      ha[2 * i] = i8x2_to_h2(ua, 0x5140), hb[2 * i] = i8x2_to_h2(ub, 0x5140);
+      ha[2 * i + 1] = i8x2_to_h2(ua, 0x5342), hb[2 * i + 1] = i8x2_to_h2(ub, 0x5342);
+    }
+#pragma unroll
+    for (int tg = 0; tg < TG; tg++) {
+      const int row = tg * 8 + g;
+      uint4 x[4] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0),
+                    make_uint4(0, 0, 0, 0)};
+      if (row < a.m) {
+        const uint4* xp = (const uint4*)(x0 + (int64_t)row * a.stride_x + k0);
+        x[0] = __ldg(xp), x[1] = __ldg(xp + 1), x[2] = __ldg(xp + 2), x[3] = __ldg(xp + 3);
+      }
+      const uint32_t xs[16] = {x[0].x, x[0].y, x[0].z, x[0].w, x[1].x, x[1].y, x[1].z, x[1].w,
+                               x[2].x, x[2].y, x[2].z, x[2].w, x[3].x, x[3].y, x[3].z, x[3].w};
+      float c[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+      for (int i = 0; i < 16; i++) mma_m16n8k8(c, ha[i], hb[i], xs[i]);
+      acc[tg][0] += c[0] * scA;
+      acc[tg][1] += c[1] * scA;
+      acc[tg][2] += c[2] * scB;
+      acc[tg][3] += c[3] * scB;
+    }
+  }
+  if (warp > 0) {
+#pragma unroll
+    for (int tg = 0; tg < TG; tg++)
+      for (int i = 0; i < 4; i++) red[warp - 1][lane][tg * 4 + i] = acc[tg][i];
+  }
+  __syncthreads();
+  if (warp > 0) return;
+#pragma unroll
+  for (int tg = 0; tg < TG; tg++) {
+    for (int w = 1; w < warps; w++)
+      for (int i = 0; i < 4; i++) acc[tg][i] += red[w - 1][lane][tg * 4 + i];
+    for (int i = 0; i < 4; i++) {
+      const int ch = ch0 + g + (i >= 2 ? 8 : 0), tok = tg * 8 + 2 * t + (i & 1);
+      if (ch >= hi || tok >= a.m) continue;
+      const int64_t off = (int64_t)tok * a.stride_y + ch;
+      if (a.y_fp32) ((float*)a.y)[off] = acc[tg][i];
+      else ((__half*)a.y)[off] = __float2half_rn(acc[tg][i]);
+    }
+  }
+}
+
 extern "C" {
-// 0 or a CUDA error. `warps`: 1-8, the K split of a tile.
+// 0 or a CUDA error. `warps`: 1-8, the K split of a tile. Up to 64 rows.
 int hi_sm75_w8_gemm(const W8Args* a, int warps, void* stream) {
-  if (a->m < 1 || a->m > 8 || a->k % GROUP || warps < 1 || warps > MAX_WARPS) return -1;
+  if (a->m < 1 || a->m > 64 || a->k % GROUP || warps < 1 || warps > MAX_WARPS) return -1;
   const int tiles = a->tiles2 + (a->n - a->c2 + 15) / 16;
-  w8_gemm_kernel<<<tiles, warps * 32, 0, (cudaStream_t)stream>>>(*a);
+  const cudaStream_t st = (cudaStream_t)stream;
+  switch ((a->m + 7) / 8) {
+    case 1: w8_gemm_kernel<<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 2: w8_gemm_rows_kernel<2><<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 3: w8_gemm_rows_kernel<3><<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 4: w8_gemm_rows_kernel<4><<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 5: w8_gemm_rows_kernel<5><<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 6: w8_gemm_rows_kernel<6><<<tiles, warps * 32, 0, st>>>(*a); break;
+    case 7: w8_gemm_rows_kernel<7><<<tiles, warps * 32, 0, st>>>(*a); break;
+    default: w8_gemm_rows_kernel<8><<<tiles, warps * 32, 0, st>>>(*a); break;
+  }
   return (int)cudaGetLastError();
 }
-int hi_sm75_w8_abi(void) { return 1; }
+int hi_sm75_w8_abi(void) { return 2; }
 }

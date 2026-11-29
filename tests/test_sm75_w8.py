@@ -1,5 +1,5 @@
 """Turing (sm75): the W8A16 tensor-core kernel (kernels/sm75/w8_gemm.cu) against the
-Triton GEMV it replaces at decode and verify size, at the model's shapes.
+Triton GEMV it replaces at decode and verify size (1-64 rows), at the model's shapes.
 
     scripts/build-sm75-kernels.sh
     venv/bin/python -m pytest -q -s tests/test_sm75_w8.py
@@ -52,7 +52,7 @@ def _reference(x3, q, s, m, c1, c2):
     return y
 
 
-@pytest.mark.parametrize("m", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize("m", [1, 2, 3, 5, 8, 9, 16, 17, 30, 48, 64])
 @pytest.mark.parametrize("name", list(SHAPES))
 @pytest.mark.parametrize("fp32_out", [False, True])
 def test_against_gemv(name, m, fp32_out):
@@ -84,6 +84,26 @@ def test_against_gemv(name, m, fp32_out):
     bound = scale * (1e-5 if fp32_out else 2 ** -10)
     assert err_new <= err_old + bound, (err_new, err_old)
     assert (new.double() - old.double()).abs().max().item() <= 2 * bound
+
+
+@pytest.mark.parametrize("name", list(SHAPES))
+def test_rows_as_the_8_row_kernel(name):
+    """Above 8 rows (`w8_gemm_rows_kernel`) every row is what the 1-8 row kernel gives it:
+    one request's verify step and six requests' give a token the same bits."""
+    lib = _lib()
+    n, k, segs = SHAPES[name]
+    g = torch.Generator(device="cuda").manual_seed(n)
+    q, s = L.quantize_int8(torch.randn(n, k, device="cuda", dtype=torch.float16, generator=g) * 0.02)
+    c1, c2 = segs or (n, n)
+    parts = 3 if segs else 1
+    m = 43
+    x3 = torch.randn(parts * m, k, device="cuda", dtype=torch.float16, generator=g)
+    many = L.w8_tc_sm75(x3, q, s, torch.empty((m, n), dtype=torch.float16, device="cuda"), m, c1, c2, lib)
+    for lo in range(0, m, 8):
+        rows = min(8, m - lo)
+        x = torch.cat([x3[p * m + lo : p * m + lo + rows] for p in range(parts)])
+        few = L.w8_tc_sm75(x, q, s, torch.empty((rows, n), dtype=torch.float16, device="cuda"), rows, c1, c2, lib)
+        assert torch.equal(many[lo : lo + rows], few)
 
 
 def test_dequant_codes():
