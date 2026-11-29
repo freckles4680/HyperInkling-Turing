@@ -111,6 +111,11 @@ KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-auto}
 # over a minute, and clients with a read timeout would drop it. 0 disables.
 SSE_KEEPALIVE=${SSE_KEEPALIVE:-30}
 IMAGES=${IMAGES:-50}             # images per request
+# Reasoning effort of requests that do not set `reasoning_effort`: none, minimal, low,
+# medium, high, xhigh, or 0.0-0.99; empty = the chat template's own 0.9. On
+# evals/agentic_bench.py (95 tasks) 0.1-0.3 scored as well as 0.9 with half the tokens,
+# and 0.9 lost 2-3 answers to reasoning that never ended (NOTES.md).
+REASONING_EFFORT=${REASONING_EFFORT:-}
 # Largest image profiled: 1,014 tokens (40 px cells), an A4 page at ~128 ppi; NBT=2048
 # encodes two per step. Larger images are scaled down to it (HYPERINKLING_IMAGE_MAX_CELLS)
 # instead of hanging. A4 at 300 ppi: IMAGE_MAX_W=2480 IMAGE_MAX_H=3508 ENCODER_CACHE=16384.
@@ -188,6 +193,13 @@ if [ "$HOST" != 127.0.0.1 ] && [ "$HOST" != localhost ] && [ -z "${VLLM_API_KEY:
 fi
 [ "$LONG_PREFILL" != 0 ] && args+=(--long-prefill-token-threshold "$LONG_PREFILL")
 [ "$ASYNC" = 0 ] && args+=(--no-async-scheduling)
+if [ -n "$REASONING_EFFORT" ]; then
+	case $REASONING_EFFORT in
+	*[!0-9.]*) effort="\"$REASONING_EFFORT\"" ;;
+	*) effort=$REASONING_EFFORT ;;
+	esac
+	args+=(--default-chat-template-kwargs "{\"reasoning_effort\":$effort}")
+fi
 # HYPERINKLING_FP16_CHECK=1: log how close the fp16 residual stream runs to fp16's limit
 # (loop.py); it syncs after every layer visit, so no CUDA graphs. Diagnostics only.
 [ "${HYPERINKLING_FP16_CHECK:-0}" = 1 ] && args+=(--enforce-eager)

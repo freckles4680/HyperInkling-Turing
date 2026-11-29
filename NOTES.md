@@ -286,6 +286,39 @@ Verify lengths for DFlash2: the adaptive policy's own runs differ by more than i
 candidates do (code 135 and 164 tok/s on two runs of 2,4,7), so 4,7 / 3,5,7 / a fixed 7
 could not be told apart on speed; 4,7 holds one CUDA graph less (~4k tokens of context).
 
+## Agentic checks and reasoning effort (`evals/agentic_bench.py`, 2026-11-29)
+
+95 original tasks, no download: `code` 32 (hidden asserts run the answer), `calls` 26 (one
+turn, eight tools: parallel calls, typed arguments, no tool when none is needed), `chain`
+24 (a database behind six tools, 3-60 calls over several turns), `fix` 13 (a repository
+with a failing test and list / read / write / run-tests tools). `selfcheck` proves every
+reference against its own check without a server. It found the stray `!` below within its
+first hour; the battery in `bench/` is greedy and single-turn and could not.
+
+Reasoning effort (`reasoning_effort`, a request field; the chat template's default is 0.9)
+against temperature, DSpark defaults, one run each, passed of 95 (code / calls / chain /
+fix), replies that ended at the 8192-token limit, tokens generated, seconds at 6 jobs:
+
+| temperature | effort | passed | code | calls | chain | fix | out of tokens | tokens | seconds |
+|---|---|---|---|---|---|---|---|---|---|
+| 0 | 0.1 | 94 | 31 | 26 | 24 | 13 | 0 | 51k | 162 |
+| 0 | 0.3 | 92 | 31 | 25 | 23 | 13 | 0 | 57k | 175 |
+| 0 | 0.7 | 93 | 30 | 26 | 24 | 13 | 0 | 73k | 236 |
+| 0 | 0.9 | 91 | 28 | 26 | 24 | 13 | 2 | 105k | 368 |
+| 0.6 | 0.1 | 95 | 32 | 26 | 24 | 13 | 0 | 52k | 189 |
+| 0.6 | 0.3 | 94 | 31 | 26 | 24 | 13 | 0 | 58k | 213 |
+| 0.6 | 0.7 | 94 | 31 | 26 | 24 | 13 | 0 | 77k | 280 |
+| 0.6 | 0.9 | 90 | 28 | 25 | 24 | 13 | 3 | 115k | 421 |
+
+- The default 0.9 is the worst and costs twice the tokens: its extra failures are replies
+  that never leave the reasoning (a sentence repeated to the limit, or edge cases weighed
+  without end). `tokenize_expr` at temperature 0 and effort 0.9 loops 3 times of 3, with or
+  without speculative decoding and on the code paths of before this date: the model's own.
+- 0.1, 0.3 and 0.7 cannot be told apart here (one task is one point, one run each), and
+  three suites sit at or near 100%: the suite is a regression gate, not a ranking of
+  efforts. `REASONING_EFFORT` in `start.sh` sets the server's default for requests that
+  name none (unset: the template's 0.9); a request's own value wins.
+
 ## Gotchas met
 
 - **Stray `!` in sampled output (fixed 2026-11-29)**: with the context lookup on and a

@@ -149,6 +149,11 @@ Benchmarks and quality (all need a running server):
   no judge = flagged SKIPPED and exported to paste into a chat, `mtbench.py import` reads the
   scores back). `PRESET=quick|standard|full`; one report,
   `.local/intelligence-<name>.txt`.
+- `evals/agentic_bench.sh <name> [suites]` (boots its own server; `evals/agentic_bench.py
+  run` against one that is up, `selfcheck` without one): 95 original tasks on code (hidden
+  asserts run it), tool calls, multi-turn tool use over a database, and repository fixes
+  with tools. `--temperature`, `--reasoning-effort`; run it at a temperature above 0 too:
+  greedy checks cannot see a sampling bug (NOTES.md "Gotchas met", the stray `!`).
 - `bench/extract_bench.py`: document extraction on public data (shared Italian system
   prompt, 1-3 DocVQA pages, JSON or summary), closed loop with `metrics_window.py` alongside.
 - `bench/greedy_ref.py save|compare`, `bench/copy_test.py`: output and acceptance checks.
