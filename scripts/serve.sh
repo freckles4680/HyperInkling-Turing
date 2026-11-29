@@ -90,6 +90,15 @@ export NBT=${NBT:-2048}
 # at long context, so refuse to start instead.
 SM75_LIB=${HYPERINKLING_SM75_LIB-venv/hyperinkling_sm75.so}
 
+# --- answers ---------------------------------------------------------------------------
+# How long the model reasons before it answers, for requests that do not say
+# (`reasoning_effort`: none, minimal, low, medium, high, xhigh, or 0.0-0.99). The model's
+# own default is 0.9; 0.3 answered evals/agentic_bench.py (code, tool calls, multi-turn
+# tool use, repository fixes) as well or better with half the tokens, and 0.9 lost answers
+# to reasoning that never ended (NOTES.md, "Agentic checks and reasoning effort"). A client
+# that sends its own value keeps it. Empty = the model's default.
+export REASONING_EFFORT=${REASONING_EFFORT-0.3}
+
 # --- speed shown in the front end ------------------------------------------------------
 # scripts/speed_proxy.py adds a line under every streamed chat answer:
 #   prefill 8,185 tok in 3.4 s (2,407 tok/s) · decode 512 tok at 84.1 tok/s
