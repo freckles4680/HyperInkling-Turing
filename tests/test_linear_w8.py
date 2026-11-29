@@ -26,6 +26,8 @@ CKPT = os.path.join(
 
 def _weights():
     out = {}
+    if not os.path.exists(CKPT):
+        pytest.skip("needs the released checkpoint in models/Inkling-2-Mini (NVFP4 / MXFP8)")
     with safe_open(CKPT, "pt", device="cuda") as f:
         for k in f.keys():
             if not (k.startswith(("model.llm.layers.4.attn.", "model.llm.layers.5.attn."))

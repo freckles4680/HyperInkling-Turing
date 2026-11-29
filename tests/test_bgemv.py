@@ -9,6 +9,11 @@ import pytest
 import torch
 
 from vllm.models.inkling2.nvidia.ops.bgemv import bgemv, controller_gemv
+from vllm.models.inkling2.nvidia.ops import act_dtype
+
+# The dtype the model runs in on this card: bf16, or fp16 on Turing (no bf16 tensor cores,
+# and cuBLAS has no bf16 GEMM with an fp32 result below sm80).
+ACT = act_dtype()
 
 RANK, WIDTH = 64, 2304
 
@@ -33,9 +38,9 @@ def _bench(fn, n=200):
 @pytest.mark.parametrize("tokens", [1, 6, 16, 32, 48, 64])
 def test_bgemv(streams, tokens):
     torch.manual_seed(0)
-    down = (torch.randn(streams, RANK, 2 * WIDTH, device="cuda") * 0.02).to(torch.bfloat16)
-    up = (torch.randn(streams, 2 * WIDTH, RANK, device="cuda") * 0.02).to(torch.bfloat16)
-    pair = torch.randn(streams, tokens, 2 * WIDTH, device="cuda").to(torch.bfloat16)
+    down = (torch.randn(streams, RANK, 2 * WIDTH, device="cuda") * 0.02).to(ACT)
+    up = (torch.randn(streams, 2 * WIDTH, RANK, device="cuda") * 0.02).to(ACT)
+    pair = torch.randn(streams, tokens, 2 * WIDTH, device="cuda").to(ACT)
 
     hidden = bgemv(pair, down)
     want_h = torch.bmm(pair, down.transpose(1, 2))
@@ -56,9 +61,9 @@ def test_bgemv(streams, tokens):
 @pytest.mark.parametrize("tokens", [1, 6, 16, 32, 48, 64])
 def test_controller_gemv(streams, tokens):
     torch.manual_seed(0)
-    down = (torch.randn(streams, RANK, 2 * WIDTH, device="cuda") * 0.02).to(torch.bfloat16)
-    up = (torch.randn(streams, 2 * WIDTH, RANK, device="cuda") * 0.02).to(torch.bfloat16)
-    pair = torch.randn(streams, tokens, 2 * WIDTH, device="cuda").to(torch.bfloat16)
+    down = (torch.randn(streams, RANK, 2 * WIDTH, device="cuda") * 0.02).to(ACT)
+    up = (torch.randn(streams, 2 * WIDTH, RANK, device="cuda") * 0.02).to(ACT)
+    pair = torch.randn(streams, tokens, 2 * WIDTH, device="cuda").to(ACT)
     got = controller_gemv(pair, down, up)
     hidden = torch.bmm(pair, down.transpose(1, 2))
     want = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)

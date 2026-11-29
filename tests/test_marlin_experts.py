@@ -37,6 +37,8 @@ E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
 def _load(layer: int) -> dict[str, torch.Tensor]:
     prefix = f"model.llm.layers.{layer}.mlp.experts."
+    if not os.path.exists(CKPT):
+        pytest.skip("needs the released checkpoint in models/Inkling-2-Mini (NVFP4 / MXFP8)")
     with safe_open(CKPT, "pt", device="cuda") as f:
         return {
             k[len(prefix) :]: f.get_tensor(k) for k in f.keys() if k.startswith(prefix)

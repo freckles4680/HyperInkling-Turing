@@ -9,6 +9,11 @@ import torch
 from test_marlin_experts import EXPERTS, GATE_CAP, HIDDEN, INTER, TOPK, UP_CAP, _load, _weights
 
 from vllm.models.inkling2.nvidia.ops.moe_marlin import MarlinExperts
+from vllm.models.inkling2.nvidia.ops import act_dtype
+
+# The dtype the model runs in on this card: bf16, or fp16 on Turing (no bf16 tensor cores,
+# and cuBLAS has no bf16 GEMM with an fp32 result below sm80).
+ACT = act_dtype()
 
 REPEAT = 20
 
@@ -18,7 +23,7 @@ def test_marlin_experts_repeat(tokens):
     torch.manual_seed(0)
     weights = _weights(_load(0), True)
     experts = MarlinExperts(weights, ((2 * INTER, HIDDEN), (HIDDEN, INTER)), "nvfp4")
-    x = (torch.randn(tokens, HIDDEN, device="cuda") * 0.5).to(torch.bfloat16)
+    x = (torch.randn(tokens, HIDDEN, device="cuda") * 0.5).to(ACT)
     ids = torch.stack(
         [torch.randperm(EXPERTS, device="cuda")[:TOPK] for _ in range(tokens)]
     ).to(torch.int32)
@@ -53,8 +58,8 @@ def test_w8_linear_repeat(tokens):
     from vllm.models.inkling2.nvidia.ops.linear_w8 import W8Linear
 
     torch.manual_seed(0)
-    lin = W8Linear((torch.randn(3072, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16))
-    x = torch.randn(tokens, HIDDEN, device="cuda").to(torch.bfloat16)
+    lin = W8Linear((torch.randn(3072, HIDDEN, device="cuda") * 0.02).to(ACT))
+    x = torch.randn(tokens, HIDDEN, device="cuda").to(ACT)
     _repeat(lambda: lin(x))
 
 
@@ -63,8 +68,8 @@ def test_bgemv_repeat(tokens):
     from vllm.models.inkling2.nvidia.ops.bgemv import bgemv
 
     torch.manual_seed(0)
-    down = (torch.randn(3, 64, 2 * HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
-    pair = torch.randn(3, tokens, 2 * HIDDEN, device="cuda").to(torch.bfloat16)
+    down = (torch.randn(3, 64, 2 * HIDDEN, device="cuda") * 0.02).to(ACT)
+    pair = torch.randn(3, tokens, 2 * HIDDEN, device="cuda").to(ACT)
     _repeat(lambda: bgemv(pair, down))
 
 
@@ -77,9 +82,9 @@ def test_short_conv_repeat(q):
     torch.manual_seed(0)
     reqs, blocks = 4, 32
     ctx = [10, 50, 90, 130]
-    cache = torch.randn(1 + reqs * blocks, H, N, WS, device="cuda").to(torch.bfloat16)
-    weight = (torch.randn(H * WS, W, device="cuda") * 0.5).to(torch.bfloat16)
-    x = torch.randn(reqs * q, H * WS, device="cuda").to(torch.bfloat16)
+    cache = torch.randn(1 + reqs * blocks, H, N, WS, device="cuda").to(ACT)
+    weight = (torch.randn(H * WS, W, device="cuda") * 0.5).to(ACT)
+    x = torch.randn(reqs * q, H * WS, device="cuda").to(ACT)
     meta = _batch([q] * reqs, ctx, 0, blocks)
     _repeat(lambda: short_conv(x, weight, cache.clone(), *meta, 0, WS))
 
@@ -89,8 +94,8 @@ def test_router_repeat(tokens):
     from vllm.models.inkling2.nvidia.ops.moe_sm90 import select_experts
 
     torch.manual_seed(0)
-    gate = (torch.randn(EXPERTS, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
-    x = torch.randn(tokens, HIDDEN, device="cuda").to(torch.bfloat16)
+    gate = (torch.randn(EXPERTS, HIDDEN, device="cuda") * 0.02).to(ACT)
+    x = torch.randn(tokens, HIDDEN, device="cuda").to(ACT)
     bias = torch.zeros(EXPERTS, device="cuda")
     bounds = torch.tensor([0, EXPERTS], dtype=torch.int32, device="cuda")
     for out in range(3):  # ids, weights, src2dst
@@ -102,8 +107,8 @@ def test_attn_res_repeat(tokens):
     from vllm.models.inkling2.nvidia.ops.attn_res import attn_res
 
     torch.manual_seed(0)
-    stack = torch.randn(3, tokens, HIDDEN, device="cuda").to(torch.bfloat16)
-    last = torch.randn(tokens, HIDDEN, device="cuda").to(torch.bfloat16)
+    stack = torch.randn(3, tokens, HIDDEN, device="cuda").to(ACT)
+    last = torch.randn(tokens, HIDDEN, device="cuda").to(ACT)
     query = torch.randn(1, HIDDEN, device="cuda") * HIDDEN**-0.5
     norm = torch.ones(1, HIDDEN, device="cuda")
     _repeat(lambda: attn_res(stack, last, None, query, norm, 1e-6, True))
@@ -114,16 +119,16 @@ def test_ll_gemm_repeat(tokens):
     from vllm.models.inkling2.nvidia.ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm
 
     torch.manual_seed(0)
-    w = (torch.randn(1024, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
-    x = torch.randn(tokens, HIDDEN, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(1024, HIDDEN, device="cuda") * 0.02).to(ACT)
+    x = torch.randn(tokens, HIDDEN, device="cuda").to(ACT)
     _repeat(lambda: sm12x_bf16_ll_gemm(x, w))
 
 
 @pytest.mark.parametrize("tokens", [17, 512, 2048])
 def test_cublas_linear_repeat(tokens):
     torch.manual_seed(0)
-    w = (torch.randn(8608, HIDDEN, device="cuda") * 0.02).to(torch.bfloat16)
-    x = torch.randn(tokens, HIDDEN, device="cuda").to(torch.bfloat16)
+    w = (torch.randn(8608, HIDDEN, device="cuda") * 0.02).to(ACT)
+    x = torch.randn(tokens, HIDDEN, device="cuda").to(ACT)
     _repeat(lambda: torch.nn.functional.linear(x, w))
 
 
@@ -141,8 +146,8 @@ def test_rel_attention_repeat(q_lens, past, window):
     # Codes without NaN (0x7f, 0xff); `_poison` covers the memory around them.
     cache = torch.randint(0, 0x60, (2, 1 + reqs * blocks, page, kv_heads, dim),
                           dtype=torch.uint8, device="cuda").view(torch.float8_e4m3fn)
-    q = torch.randn(tokens, heads, dim, device="cuda").to(torch.bfloat16)
-    rel = torch.randn(tokens + 128, heads, extent + 256, device="cuda").to(torch.bfloat16)
+    q = torch.randn(tokens, heads, dim, device="cuda").to(ACT)
+    rel = torch.randn(tokens + 128, heads, extent + 256, device="cuda").to(ACT)
     table = 1 + torch.arange(reqs * blocks, dtype=torch.int32, device="cuda").view(reqs, blocks)
     lens = torch.tensor([past + n for n in q_lens], dtype=torch.int32, device="cuda")
     cu = torch.tensor([0, *q_lens], device="cuda").cumsum(0).to(torch.int32)

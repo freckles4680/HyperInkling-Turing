@@ -65,6 +65,17 @@ def _tiny_text_model():
 
 
 def test_chunked_layers_match_one_pass():
+    import inspect
+
+    qwen = pytest.importorskip("transformers.models.qwen3_5.modeling_qwen3_5")
+    if "get_conv_state" in inspect.getsource(qwen) and not hasattr(
+        clef_server._OneLayerState, "get_conv_state"
+    ):
+        pytest.skip(
+            "this venv's transformers asks the layer state for get_conv_state, which "
+            "clef_server.py (written for Clef's own venv, scripts/setup-clef.sh) does not "
+            "have: run this test there"
+        )
     model = _tiny_text_model()
     clef_server.no_gqa_in_sdpa()
     ids = torch.randint(0, 101, (1, 300))
