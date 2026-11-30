@@ -16,9 +16,12 @@ Turing:
 - **Attention.** Prefill and decode run on the fp16 tensor cores, in CUDA `mma.sync`
   kernels built outside vLLM that keep each warp's rows in registers (`kernels/sm75/`,
   `scripts/build-sm75-kernels.sh`).
-- **Linear layers at decode size.** INT8 linears of 1-8 rows (decode and verify) on the fp16
-  tensor cores, in a CUDA `mma.sync` kernel (`kernels/sm75/w8_gemm.cu`); GEMVs that use no
-  `tl.dot` for the rest, with tiles measured on a 2080 Ti (`gemv_sm75`, `gemv3_sm75`).
+- **Linear layers at decode size.** INT8 linears of 1-64 rows (decode and verify, one
+  request or several) on the fp16 tensor cores, in a CUDA `mma.sync` kernel
+  (`kernels/sm75/w8_gemm.cu`); GEMVs that use no `tl.dot` for the rest, with tiles measured
+  on a 2080 Ti (`gemv_sm75`, `gemv3_sm75`).
+- **Prefill experts.** The INT4 expert GEMMs of prefill steps on the tensor cores too
+  (`kernels/sm75/moe_int4.cu`), from the same tensors Marlin reads at decode.
 - **Tile sizes.** Smaller tiles wherever the Ampere ones went past 64 KB of shared memory.
   `bench/sm75_compile.py` checks every kernel offline, with no GPU.
 
@@ -44,42 +47,47 @@ context (see below), so run headless when you can.
 
 ## Results on the 2080 Ti (22 GB, native Linux)
 
-**Current build (2026-11-29), a desktop running on the card**, defaults (DFlash2 drafter,
-KV cache in 8 bits). One request:
+**Current build (2026-11-30), a desktop running on the card**, defaults (KV cache in 8
+bits, greedy). One request:
 `SPECS=dflash2 CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh`; by kind of
-text and six at once: `bench/spec_bench.py`, greedy.
+text and six at once: `bench/spec_bench.py`.
 
 | | DFlash2 (default) | DSpark (`SPEC=dspark`) |
 |---|---|---|
 | decode step at 8k / 90k context | **24.3 / 25.7 ms** | 23.6 / 27.2 ms |
+| decode at 8k / 90k context, one request | **114-144 / 115-129 tok/s** (four runs) | about 103 / 108 tok/s (one earlier run) |
 | prefill at 8k / 90k context | 3,420-3,630 / 2,490-2,520 tok/s | 3,590-3,650 / 2,500-2,530 tok/s (two runs each, back to back) |
 | chat / code / structured / prose / doc, one request | **125 / 155 / 220 / 106 / 156 tok/s** | 87 / 131 / 179 / 84 / 115 tok/s |
 | six requests at once, total | **299 tok/s** | 219 tok/s |
 | longest request, two slots | 100k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
+| time to first answer after a cold start (`serve.sh`, kernels cached) | about 1 min | |
 
 A step costs about the same with either drafter; DFlash2 gets more tokens out of one (2.5
 to 5.4 against 1.5 to 4.5). Prefill is the same within the noise of a run (a figure moves
-by up to 10% with the state of the card: compare back to back). The table below is the
-first build on this card (2026-11-26, DSpark), kept for its headless column, which has
-not been measured since: the step at 90k has gone from 39.7 ms to 25.7 with a desktop
-running, and 8k prefill from 2,250 tok/s to 3,400-3,650.
+by up to 10% with the state of the card: compare back to back). Tokens per second depends
+on how many drafts the model accepts, which changes with the text and from run to run, so
+step times are the stable number, and the one to compare between builds. For reference,
+the same model in Unsloth on this card gives about 40 tok/s.
 
-| | headless | desktop running on the card |
+Checks on this build with DFlash2 at reasoning effort 0.3: `evals/agentic_bench.sh` (95
+tasks: code, tool calls, multi-turn tool use, repository fixes) passes 94 at temperature 0
+and 93 at 0.6; `evals/sampling_check.py` finds no stray token in 64 sampled code answers.
+
+**The first build on this card (2026-11-26, DSpark)**, kept for its headless column, which
+has not been measured since. With a desktop running, the step at 90k has gone from 39.7 ms
+to 25.7 since then, 90k prefill from 1,071 tok/s to about 2,500, and 8k prefill from 2,250
+to 3,400-3,650.
+
+| first build | headless | desktop running on the card |
 |---|---|---|
-| decode at 90k context | **93 tok/s** (36.5 ms a step) | 83-85 tok/s (39.7-40.8 ms a step) |
-| prefill at 90k context | **1,154 tok/s** | 1,071 tok/s |
+| decode at 90k context | 93 tok/s (36.5 ms a step) | 83-85 tok/s (39.7-40.8 ms a step) |
+| prefill at 90k context | 1,154 tok/s | 1,071 tok/s |
 | decode at 8k context | 84 tok/s (28.0 ms a step) | 85 tok/s (31.0 ms a step) |
 | prefill at 8k context | 2,445 tok/s | 2,250 tok/s |
 | longest request (`MAX_LEN=auto`, one slot) | ~145k tokens | ~120k tokens |
 
-Decode speed in tokens per second depends on how many drafts the model accepts. DSpark gives
-2.7 to 3.6 tokens a step, depending on the text and the run, so 8k and 90k can look alike in
-tok/s even though the step at 8k is faster. Step times are the stable number, and the one
-to compare between builds. For reference, the same model in Unsloth on this card gives about
-40 tok/s.
-
-A desktop on the same GPU takes turns with the server. It costs about 3 ms a step, 11% of
-prefill and 25k tokens of context. To stop it,
+A desktop on the same GPU takes turns with the server. On the first build it cost about
+3 ms a step, 11% of prefill and 25k tokens of context. To stop it,
 run `sudo systemctl isolate multi-user.target` (this closes the graphical session;
 `graphical.target` brings it back), or drive the display from another GPU.
 
@@ -103,17 +111,20 @@ the same as here, so the gap comes from how long one step takes:
 
 - **Memory bandwidth, about 1.5-1.6x.** Decode reads the weights once a step: 1,008 GB/s on a
   3090 Ti and 936 on a 3090, against 616 on a 2080 Ti.
-- **Kernels, roughly another 1.5-2x (an estimate: the rest of the gap).** On Ampere, Triton puts the verify step's 3-8 rows on
-  tensor cores, uses bf16, async copies and ~100 KB of shared memory, and Marlin is tuned
-  for it. On Turing, Triton emits no tensor-core instructions at all. Attention needed a
-  hand-written CUDA kernel, the linears a dot-free GEMV, and every tile had to shrink to
-  fit 64 KB.
+- **Kernels, roughly another 1.4-1.5x (an estimate: the rest of the gap).** On Ampere,
+  Triton puts the verify step's 3-8 rows on tensor cores, uses bf16, async copies and
+  ~100 KB of shared memory, and Marlin is tuned for it. On Turing, Triton emits no
+  tensor-core instructions at all. Attention, the INT8 linears and the prefill experts
+  needed hand-written CUDA kernels, the rest a dot-free GEMV, and every tile had to shrink
+  to fit 64 KB. GeForce Turing also runs its tensor cores at half rate with fp32
+  accumulators.
 - **Prefill compute.** gpu-unlock lifts the 3090 Ti's tensor cores to ~102 TFLOPS, and
   prefill is compute-bound, which is why upstream reaches ~6,200 tok/s against our
-  2,445 at 8k.
+  3,400-3,650 at 8k.
 
-At 8k with a desktop running, a step takes ~28-31 ms here and, from upstream's figures, roughly 10-11 ms on the 3090 Ti, so
-84 tok/s against 267. Upstream's full tables, as published, are in
+At 8k with a desktop running, a step takes ~24 ms here and, from upstream's figures,
+roughly 10-11 ms on the 3090 Ti, so with DSpark about 103 tok/s against 267 (114-144 here
+with DFlash2). Upstream's full tables, as published, are in
 [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 
 ## What runs where (Turing)
@@ -234,7 +245,7 @@ Every benchmark needs the GPU to itself. Scripts that boot their own server refu
 ```bash
 scripts/turing-report.sh <name>        # GPU state, kernel tests, prefill/decode profiles, long-context bench:
                                        #   one file to share, .local/turing-report-<name>.txt
-SPECS=dspark CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh <name>   # the results table
+SPECS="dflash2 dspark" CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh <name>   # the results table
 STEPS="system quality" scripts/turing-report.sh quality    # GSM8K, tool calls, DocVQA on their own server
 venv/bin/python bench/spec_bench.py 8080 256               # draft acceptance per kind of text
 evals/agentic_bench.sh <name>                              # code, tool calls, multi-turn tool use, repository fixes (95 tasks)
