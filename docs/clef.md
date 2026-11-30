@@ -136,8 +136,7 @@ models.toml holds requests until a given log line instead.
 
 - A switch costs one boot: Inkling's boot (a minute or two; its warm-up goes on behind
   the first requests),
-  or Clef's load (about 25 s once the fit check has its measurements: 21 s of loading
-  and a self-test; expected, not yet timed).
+  or Clef's load (24 s measured once the fit check has its measurements).
 - Both models run on 127.0.0.1 without a key. `API_KEY` is checked at the switcher.
 - `scripts/models.toml` lists the models and how to start them. Each model's settings stay
   in its own script (`serve.sh`, `clef.sh`). `[switch] idle_unload` frees the GPU after some
