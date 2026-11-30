@@ -28,10 +28,15 @@ services:
       HF_HOME: /app/models/.hf-home
     entrypoint: ["/bin/bash", "-c"]
     command:
-      - >-
+      - |
+        # The DFlash2 drafter when the .env asks for it (the wizard's default).
+        draft=/app/models/Inkling-2-Mini-DFlash2
+        if [ "${SPEC:-}" = dflash2 ] && [ ! -f "$$draft/model.safetensors" ]; then
+          hf download incoai/Inkling-2-Mini-DFlash2 --local-dir "$$draft" || exit 1
+        fi
         test -f /app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}/config.json ||
-        hf download ${HF_REPO:-Pentium95/Inkling-2-Mini-W4A16-g128-gptq}
-        --local-dir /app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}
+        hf download ${HF_REPO:-Pentium95/Inkling-2-Mini-W4A16-g128-gptq} \
+          --local-dir /app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}
     volumes:
       - ./models:/app/models
 
@@ -46,6 +51,7 @@ services:
         required: false
     environment:
       MODEL: /app/models/${CHECKPOINT:-Inkling-2-Mini-W4A16-g128-gptq}
+      DFLASH2_MODEL: /app/models/Inkling-2-Mini-DFlash2
       HOST: 0.0.0.0
       PORT: "8000"
     ports:

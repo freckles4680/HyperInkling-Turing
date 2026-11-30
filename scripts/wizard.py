@@ -12,7 +12,9 @@ nothing else on the GPU (bench/memory_matrix.sh), KV cache at 8 bits per value. 
 with other memory (a 22 GB 2080 Ti) the rows measured at that size are used if there are
 any, else the 24 GiB ones minus the KV the missing memory would have held. On Turing the
 estimate is then moved onto the context measured on a 22 GB 2080 Ti (TURING_MEASURED):
-the fp16 drafter and the Turing kernels take memory the 3090 rows do not count.
+the fp16 drafter and the Turing kernels take memory the 3090 rows do not count. The table
+has no DFlash2 rows: its context is DSpark's, moved on Turing by what was measured on the
+2080 Ti (TURING_DFLASH2).
 Standard library only, so it runs wherever Python 3.9+ does (Linux, macOS, Windows).
 """
 
@@ -30,12 +32,16 @@ TABLE = REPO / "docs" / "memory_matrix.tsv"
 MAX_CONTEXT = 1_048_576  # the model's own limit
 # Per-token KV of a long request (the 8 full-attention layer visits, 8-bit; the DSpark
 # drafter adds its own full-attention layer), to turn GiB into tokens.
-KIB_PER_TOKEN = {"dspark": 18, "off": 16}
+KIB_PER_TOKEN = {"dflash2": 16, "dspark": 18, "off": 16}  # DFlash2's layers are windowed
+DFLASH2_REPO, DFLASH2_DIR = "incoai/Inkling-2-Mini-DFlash2", "Inkling-2-Mini-DFlash2"
+# DFlash2 against DSpark on the 22 GB 2080 Ti (2 requests, a desktop on the card,
+# 2026-11-29; NOTES.md): tokens of context with async on and chunk 2048 (123.4k against
+# 137.5k), then what async off (143.5k) and chunk 1024 (153.1k) give DFlash2.
+TURING_DFLASH2 = {"base": -14_100, "async_off": 20_100, "nbt_1024": 29_700}
+# Decode tok/s of one request on the 2080 Ti with a desktop on it, chat / code (README).
+DECODE_TURING = {"dflash2": "125 / 155", "dspark": "87 / 131"}
 # Decode tok/s of one request, 8k context, RTX 3090 Ti (upstream's README).
 DECODE_1 = {"dspark": 254, "off": 131}
-# The same on a 22 GB 2080 Ti, headless (README): 84 at 8k, 93 at 90k context. Without
-# DSpark it has not been measured on Turing.
-DECODE_1_TURING = "84-93"
 # Longest request measured on a 22 GB 2080 Ti, headless, MAX_LEN=auto (2026-11-26): vision
 # tower on the GPU, DSpark, async on, 1 request, prefill chunk 2048. A desktop on the card
 # took ~25k tokens of it (120k).
@@ -222,11 +228,29 @@ def main():
         print(f"\nContext below: measured at {measured_gib} GiB, scaled to {gpu_gib:g} GiB.")
     print()
 
-    def fit(vision, spec, *a):
-        n = expected(rows, vision, spec, *a)
+    def fit(vision, spec, async_, seqs, nbt):
+        if spec == "dflash2" and not any(k[1] == "dflash2" for k in rows):
+            return fit_dflash2(vision, async_, seqs, nbt)
+        n = expected(rows, vision, spec, async_, seqs, nbt)
         if n is None:
             return None
         return max(0, min(MAX_CONTEXT, n + memory_shift(gpu_gib, measured_gib, spec)
+                          + shift_turing))
+
+    def fit_dflash2(vision, async_, seqs, nbt):
+        """DFlash2 without rows of its own: DSpark's estimate, on Turing moved by the
+        differences measured on the 2080 Ti."""
+        if not turing:
+            n = expected(rows, vision, "dspark", async_, seqs, nbt)
+        else:
+            n = expected(rows, vision, "dspark", True, seqs, 2048)
+            if n is not None:
+                n += TURING_DFLASH2["base"]
+                n += 0 if async_ else TURING_DFLASH2["async_off"]
+                n += TURING_DFLASH2["nbt_1024"] if nbt == 1024 else 0
+        if n is None:
+            return None
+        return max(0, min(MAX_CONTEXT, n + memory_shift(gpu_gib, measured_gib, "dspark")
                           + shift_turing))
 
     def ctx(*a):
@@ -253,20 +277,27 @@ def main():
               f"{ctx(vision, 'dspark', True, seqs, 2048)})")
     vision = {k: v for k, v, _ in towers}[ask("   choice", "abc", "a")]
 
-    print("\n3) Speculative decoding with the bundled DSpark drafter?")
+    print("\n3) Speculative decoding (the target verifies every draft: the same output, "
+          "faster).")
     if turing:
-        speed = (f"one request decodes ~{DECODE_1_TURING} tok/s on a 22 GB 2080 Ti (without "
-                 "it: not measured on Turing)")
+        fast = (f"one request decodes ~{DECODE_TURING['dflash2']} tok/s on chat / code on "
+                "a 22 GB 2080 Ti,\n      ~300 in total with six requests")
+        slow = (f"~{DECODE_TURING['dspark']} tok/s on chat / code, ~220 with six requests "
+                "(without a drafter:\n      not measured on Turing)")
     else:
-        speed = (f"one request decodes ~{DECODE_1['dspark']} tok/s instead of "
-                 f"~{DECODE_1['off']} on a 3090 Ti")
-    print(f"   y) yes: {speed} (more on code and structured output, less on free prose); "
+        fast = "upstream measures +12-45% decode over DSpark on a 3090 Ti"
+        slow = (f"one request decodes ~{DECODE_1['dspark']} tok/s instead of "
+                f"~{DECODE_1['off']} on a 3090 Ti")
+    unmeasured = "" if turing else " (not measured in this table: DSpark's)"
+    print(f"   a) DFlash2 ({DFLASH2_REPO}, a 1 GB download): {fast}; longest request "
+          f"{ctx(vision, 'dflash2', True, seqs, 2048)}{unmeasured}")
+    print(f"   b) DSpark (the checkpoint's own drafter, it sees the whole context): {slow}; "
           f"longest request {ctx(vision, 'dspark', True, seqs, 2048)}")
-    print(f"   n) no: longest request {ctx(vision, 'off', True, seqs, 2048)}")
-    spec = "dspark" if ask("   choice", "yn", "y") == "y" else "off"
+    print(f"   c) none: longest request {ctx(vision, 'off', True, seqs, 2048)}")
+    spec = {"a": "dflash2", "b": "dspark", "c": "off"}[ask("   choice", "abc", "a")]
 
     adaptive = "n"
-    if spec == "dspark":
+    if spec != "off":
         print("\n3a) Adaptive verify length and drafts from the context: +43% while the "
               "answer copies the prompt, +4-10% on free text and code, for "
               f"~{fmt_tokens(ADAPTIVE_COST)} of context.")
@@ -294,8 +325,14 @@ def main():
     on = fit(vision, spec, True, seqs, nbt)
     off = fit(vision, spec, False, seqs, nbt)
     gain = f"~{fmt_tokens(off - on)} more context" if on and off else "more context"
-    print(f"\n6) Async scheduling (two steps in flight): +3-4% decode; off: {gain}.")
-    async_ = ask("   enable", "yn", "y") == "y"
+    if turing and spec == "dflash2":
+        # scripts/serve.sh: off costs nothing with one request, 2-6% of the total with six.
+        print("\n6) Async scheduling (two steps in flight): no gain with one request, 2-6% "
+              f"more in total with six; off: {gain}.")
+        async_ = ask("   enable", "yn", "n") == "y"
+    else:
+        print(f"\n6) Async scheduling (two steps in flight): +3-4% decode; off: {gain}.")
+        async_ = ask("   enable", "yn", "y") == "y"
 
     display = "0.5, measured on a 2080 Ti" if turing else "1"
     headroom = ask(f"\n7) GiB of GPU memory to leave free (a display on this GPU: {display})",
@@ -306,7 +343,7 @@ def main():
         print(f"\n   Nothing fits: at {gpu_gib:g} GiB the weights and activations leave no "
               "KV cache with these choices.")
     if longest:
-        if adaptive == "n" and spec == "dspark":
+        if adaptive == "n" and spec != "off":
             longest += ADAPTIVE_COST
         longest -= int(headroom * 2**20 / KIB_PER_TOKEN[spec])
     print(f"\n8) Longest request: auto fits it to the GPU at boot (expected "
@@ -357,7 +394,7 @@ def main():
         env["IMAGES"] = 0
     if vision == "host":
         env["HYPERINKLING_VISION_HOST"] = 1
-    if spec == "dspark" and adaptive == "n":
+    if spec != "off" and adaptive == "n":
         env["HYPERINKLING_SPEC_ADAPTIVE"] = ""
         env["HYPERINKLING_LOOKUP"] = 0
     if tier != "auto" and tier > 36:  # compose's /dev/shm default is 48
@@ -394,6 +431,8 @@ def main():
     print("\nStart it:  docker compose up -d     (logs: docker compose logs -f; the first start"
           " downloads the checkpoint)")
     print(f"Native:    hf download {repo} --local-dir models/{local}   (once)")
+    if spec == "dflash2":
+        print(f"           hf download {DFLASH2_REPO} --local-dir models/{DFLASH2_DIR}   (once)")
     exports = " ".join(f"{k}={v}" for k, v in env.items()
                        if k not in ("UID", "GID", "SHM_GB", "BIND", "HF_REPO", "CHECKPOINT",
                                     "IMAGE"))

@@ -39,3 +39,38 @@ def test_turing_estimate_lands_on_the_measured_length():
     rows, ref = wizard.pick_table(tables, gib)
     estimate = wizard.expected(rows, *key) + wizard.memory_shift(gib, ref, key[1])
     assert estimate + wizard.turing_shift(tables) == measured
+
+
+def _run(monkeypatch, capsys, answers, *argv):
+    feed = iter(answers)
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(feed, ""))
+    monkeypatch.setattr("sys.argv", ["wizard.py", "--print", *argv])
+    wizard.main()
+    return capsys.readouterr().out
+
+
+def test_turing_defaults_ask_for_dflash2_with_async_off(monkeypatch, capsys):
+    out = _run(monkeypatch, capsys, [], "--gpu-gib", "22", "--compute-cap", "7.5")
+    assert "SPEC=dflash2\n" in out and "ASYNC=0\n" in out
+    assert "hf download incoai/Inkling-2-Mini-DFlash2" in out
+
+
+def test_dflash2_context_on_turing_follows_the_measured_differences(monkeypatch, capsys):
+    import re
+
+    def longest(answers):
+        out = _run(monkeypatch, capsys, answers, "--gpu-gib", "22", "--compute-cap", "7.5")
+        return int(re.search(r"expected ~(\d+)k", out).group(1))
+
+    # checkpoint, requests, tower, drafter, adaptive, image, chunk, async
+    dspark = longest(["", "", "", "b", "", "", "", "y"])
+    on = longest(["", "", "", "a", "", "", "", "y"])
+    off = longest(["", "", "", "a", "", "", "", "n"])
+    assert dspark - on == 14 and off - on == 20
+
+
+def test_every_drafter_choice_writes_its_spec(monkeypatch, capsys):
+    for choice, spec in (("a", "dflash2"), ("b", "dspark"), ("c", "off")):
+        out = _run(monkeypatch, capsys, ["", "", "", choice], "--gpu-gib", "24",
+                   "--compute-cap", "8.6")
+        assert f"SPEC={spec}\n" in out

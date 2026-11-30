@@ -218,8 +218,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   DFlash2 run that hour read 3,630 / 2,485. ("4-10% slower", first written here, set
   3,264 against 3,371-3,617 from runs hours apart: the card's state moves a prefill figure
   by that much. Compare back to back, with the clock logged.)
-  The wizard (`scripts/wizard.py`) still offers DSpark or none: its memory table has no
-  DFlash2 rows.
+  The wizard (`scripts/wizard.py`) offers DFlash2 first, then DSpark or none. Its memory
+  table has no DFlash2 rows: the context shown is DSpark's moved by the differences
+  measured here at two slots (`TURING_DFLASH2`: -14k, async off +20k, chunk 1024 +30k), and
+  on Turing it proposes async off, as `serve.sh`. Compose downloads the drafter when the
+  `.env` says `SPEC=dflash2`.
 
 - **`incoai/Inkling-2-Mini-DFlash2`** (a separate 1 GB download into
   `models/Inkling-2-Mini-DFlash2`, `DFLASH2_MODEL`): 5 layers with a 2048-token window, 16
