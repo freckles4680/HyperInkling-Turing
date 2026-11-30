@@ -261,6 +261,11 @@ echo "=================================================="
 if [ -z "${CUDA_HOME:-}" ] && [ -f "$REPO/venv/cuda_home" ]; then
 	CUDA_HOME=$(cat "$REPO/venv/cuda_home")
 fi
+# Neither: /usr/local/cuda when it is CUDA 13, as the build scripts assume. An older nvcc
+# first on PATH (/usr/bin/nvcc) fails the build ("Unknown option '--compress-mode=size'").
+if [ -z "${CUDA_HOME:-}" ] && /usr/local/cuda/bin/nvcc --version 2> /dev/null | grep -q 'release 13\.'; then
+	CUDA_HOME=/usr/local/cuda
+fi
 if [ -n "${CUDA_HOME:-}" ]; then
 	export CUDA_HOME PATH="$CUDA_HOME/bin:$PATH"
 fi

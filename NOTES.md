@@ -210,7 +210,7 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   against 219; the agentic suite 93-94 of 95) and holds less: at two slots with a desktop
   on the card 123k tokens against 137k. Async scheduling off gives 144k (two steps in
   flight each hold caches) at no cost for one request (24.2 ms a step either way) and 2-6%
-  at six, so `serve.sh` runs DFlash2 with `ASYNC=0` and keeps `MAX_LEN=131072`. `NBT=1024`
+  at six, so `serve.sh` runs DFlash2 with `ASYNC=0` (and `MAX_LEN=100000`, the owner's margin). `NBT=1024`
   gives 153k but prefills 13-17% slower (8k: 3,264 -> 2,705 tok/s). Verify lengths 4,7 in
   place of 2,4,7 change neither the speed nor, at two slots, the context.
   Its prefill is DSpark's within the noise of a run: back to back on 2026-11-30 (DSpark,

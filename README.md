@@ -55,7 +55,7 @@ text and six at once: `bench/spec_bench.py`, greedy.
 | prefill at 8k / 90k context | 3,420-3,630 / 2,490-2,520 tok/s | 3,590-3,650 / 2,500-2,530 tok/s (two runs each, back to back) |
 | chat / code / structured / prose / doc, one request | **125 / 155 / 220 / 106 / 156 tok/s** | 87 / 131 / 179 / 84 / 115 tok/s |
 | six requests at once, total | **299 tok/s** | 219 tok/s |
-| longest request, two slots | 128k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
+| longest request, two slots | 100k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
 
 A step costs about the same with either drafter; DFlash2 gets more tokens out of one (2.5
 to 5.4 against 1.5 to 4.5). Prefill is the same within the noise of a run (a figure moves
@@ -186,7 +186,7 @@ and runs `./start.sh`, the launcher that lists every knob with its measurements.
 - **`API_KEY`** is empty, so anyone who can reach the port can use it. Set one
   (`openssl rand -hex 16`) on any network you do not fully trust.
 - **`MAX_SEQS=2`** is one chat plus the side requests front ends send (titles, tags), and
-  **`MAX_LEN=131072`** (128k) is the longest request: the boot fails at once if it does not
+  **`MAX_LEN=100000`** (100k) is the longest request: the boot fails at once if it does not
   fit (`MAX_LEN=auto` takes whatever does).
 - **`REASONING_EFFORT=0.3`** is how long the model reasons when a request does not say
   (its own default is 0.9, which costs twice the tokens and now and then never stops

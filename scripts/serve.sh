@@ -44,7 +44,8 @@ export SERVED_NAME=${SERVED_NAME:-inkling-2-mini}
 # more context. 2 = one chat plus the side request front ends send (titles, tags). Raise it
 # for several users; one request alone is fastest per user.
 export MAX_SEQS=${MAX_SEQS:-2}
-# Longest request in tokens (prompt + answer): 128k (131072). The boot fails at once if it
+# Longest request in tokens (prompt + answer): 100k, well inside what fits, so a desktop
+# or another program taking some of the card does not stop the boot. The boot fails at once if it
 # does not fit, rather than serving less; MAX_LEN=auto takes whatever fits. What the card
 # holds at two slots with a desktop on it (2026-11-29; headless is about 25k more):
 #   DFlash2, async scheduling off (the settings here)   144k
@@ -55,11 +56,11 @@ export MAX_SEQS=${MAX_SEQS:-2}
 #   curl -s http://127.0.0.1:8080/v1/models | grep -o '"max_model_len":[0-9]*'
 # A number here instead of auto caps the length, and the boot fails if it does not fit: the
 # way to be told at once when a setting stopped it fitting.
-export MAX_LEN=${MAX_LEN:-131072}
+export MAX_LEN=${MAX_LEN:-100000}
 # Async scheduling keeps two steps in flight, and each holds its share of the caches: about
 # 20k tokens of context. Off costs nothing measurable for one request (24.2 ms a step
 # either way, same prefill) and 2-6% of the total with six at once, so it is off here to
-# hold 128k with the DFlash2 drafter. ASYNC=1 for the last few percent with many users
+# hold the most context with the DFlash2 drafter. ASYNC=1 for the last few percent with many users
 # (then MAX_LEN=auto, or NBT=1024 below: 30k more, prefill 13-17% slower).
 export ASYNC=${ASYNC:-0}
 # Share of the GPU's memory vLLM may use. 0.95 leaves room for a desktop; headless, 0.97

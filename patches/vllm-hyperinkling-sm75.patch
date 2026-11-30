@@ -1,4 +1,4 @@
-From 1455245d6922476a99a0932a9a47de74480edcef Mon Sep 17 00:00:00 2001
+From 3e5baca6250d77b91e3f8b6f5d30d9ef756ab3df Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -127,81 +127,8 @@ gates PDL/TMA, e4m3 conversions and the native conv/mix kernels below SM90):
 - HYPERINKLING_FP16_CHECK=1: Inkling2LoopModel.forward logs each new record
   of the residual stream's max |value| above 4096, and any non-finite
   value, by layer and pass (fp16 headroom on Turing; run eager).
-- W8 linears of 1-8 rows on sm75 on the fp16 tensor cores (w8_tc_sm75): a
-  mma.sync m16n8k8 kernel of the HyperInkling repository (kernels/sm75/w8_gemm.cu,
-  through ctypes from HYPERINKLING_SM75_LIB), each 128-input group summed into
-  fresh fp32 accumulators and then scaled in fp32 (only the summation order
-  differs from _w8_gemv_kernel); one row only below 4096 outputs; gemv3_sm75's
-  three-input q/k/v too. HYPERINKLING_SM75_W8_TC=0 keeps the Triton GEMV. At 5-8
-  rows on a 2080 Ti: qkvr 69 -> 41 us, wo 37 -> 18, LM head 1630 -> 840.
-- Sliding-window decode partials on sm75 (the local layers and the DSpark draft's
-  windowed block attention) on rel_decode_kernel of the same library
-  (rel_attention_sm75(registers=True)): one-warp blocks of 16 rows keeping Q, S, P
-  and O in registers on mma.sync m16n8k8, online softmax across 32-key iterations;
-  local layers get cdiv(window - 1 + tokens, 64) + 1 splits.
-  HYPERINKLING_SM75_REG_DECODE=0 keeps the Triton kernel. 2080 Ti: 5 tokens over a
-  1024-key window 77 -> 17 us a launch, the draft's 8 tokens 420 -> 18.
-- Full-layer decode partials on sm75 on rel_decode_kernel too (8 one-warp blocks
-  per SM, register_full_splits); HYPERINKLING_SM75_REG_FULL=0 keeps the phased
-  kernel. 2080 Ti, 90k keys, 5 tokens: 1281 -> 364 us a launch.
-- Prefill attention on sm75 on rel_prefill_kernel of the same library
-  (rel_attention_sm75(registers=True) in MODE_OUT_LSE): each warp keeps its 16 rows'
-  Q, S, P and O in registers on mma.sync m16n8k8 with an online softmax, a block's 4
-  warps share K and V decoded once into shared memory and read with ldmatrix;
-  register_prefill_shape picks 64 keys an iteration for full layers, 32 for window
-  ones (HYPERINKLING_SM75_PREFILL_SHAPE to measure others).
-  HYPERINKLING_SM75_REG_PREFILL=0 keeps the phased kernel. 2080 Ti, a 2048-token
-  chunk: full layer at 90k tokens 327 -> 67 ms, window layer 5.0 -> 1.2 ms.
-- The separate q/r prologue launch (_qr_rel_kernel, 2048+ tokens) on sm75 at one
-  token a program over 128 columns (_prologue_qr_tokens, _qr_block_e), the same
-  bits as 8 tokens over 256: 2080 Ti, 2048 tokens, 1490 -> 529 us a launch.
-- sm75 W8 linears above 64 rows dequantize in one launch (_w8_dequant_kernel) and
-  write the cuBLAS product into `out` (torch.mm(out=)) instead of three elementwise
-  launches and a copy: the same bits. HYPERINKLING_SM75_W8_DEQUANT=0 keeps the old
-  path. A prefill linear 15-30% faster.
-- DFlash2 drafts (incoai/Inkling-2-Mini-DFlash2), after HyperInkling 0.1.6: the
-  Inkling2 DFlash2 speculator config and speculator (capture ids as-is, the target's
-  embed_norm on the shared embeddings, selector_softcap_mode "after_correction"),
-  the draft's attention in block_decode_attention (BlockDraftImpl; on sm75 the
-  register kernel, with the activations' queries: supports_quant_query_input off),
-  the shared INT8 head through Inkling2LogitsProcessor, ContextLookup.claim_candidates
-  for DFlash2's sparse draft-logits cache, and adaptive_k leaving the acceptance as
-  it was on a step that verified no draft. On sm75 the draft layers are built on the
-  KV-write-only backend (qwen3_dflash.DRAFT_ATTN_BACKEND: the selected Triton backend
-  refuses the fp8 cache), the draft linears stay fp16 on cuBLAS, and the draft's
-  residual stream and the grouped convs' second halves run in fp32 up to the next
-  norm (_widen_residual): they pass fp16's range in the last layer, where 80% of
-  the draft steps had NaN rows (2.0 -> 3.45 tokens a step at 6 requests).
-  2080 Ti, bench/spec_bench.py at temperature 0, against DSpark: chat 82 -> 116
-  tok/s, code 124 -> 135, structured 169 -> 193, prose 80 -> 103, 6 requests
-  169 -> 215 aggregate; 8k context 25.35 -> 25.33 ms a step at 2.60 -> 3.22 tokens,
-  87k 28.06 -> 26.41 ms at 3.03 -> 3.07. The fp16 drafter costs ~25k tokens of KV.
-- Turing, prefill experts: from 1024 tokens a step (HYPERINKLING_SM75_MOE_MIN) the
-  two expert GEMMs run on kernels/sm75/moe_int4.cu (ops/moe_int4_sm75.py), from
-  Marlin's own tensors: up to 128 rows of an expert a task, the weights
-  dequantized once for them into shared memory, an expert's last task sized to
-  its rows (64, 96, 128) and its last rows up to 48 left to Marlin in blocks of
-  16-48 (plan on the host, hi_sm75_moe_plan). 61 TFLOPS on full tasks against
-  Marlin's 44 (the card's mma.sync rate with fp16 accumulators is 93); fp16
-  accumulators as Marlin's. 2080 Ti, one request: 8k prefill 2,886 -> 3,268
-  tok/s, 90k 2,168 -> 2,378. HYPERINKLING_SM75_MOE=0 keeps Marlin.
-- Turing, verify steps of several requests: the INT8 linears of 9-64 rows on
-  tensor cores too (w8_gemm_rows_kernel in kernels/sm75/w8_gemm.cu: the 1-8 row
-  kernel with the rows in groups of 8, each row bit for bit what that kernel
-  gives it), where the Triton GEMV took 18.7 ms of a 50 ms step at 6 requests.
-  2.0-2.7x at 12-64 rows. 2080 Ti, bench/spec_bench.py, 6 requests: DSpark
-  177 -> 219 tok/s, DFlash2 213 -> 281. HYPERINKLING_SM75_W8_TC_ROWS=8: as before.
-- Turing, drafters: HYPERINKLING_DRAFT_W8=1 (start.sh's default there) loads the
-  DSpark and DFlash2 draft layers' linears as INT8 (W8Linear) instead of fp16 on
-  cuBLAS: on the mma.sync W8 kernels, ~9k tokens of KV back each (DFlash2 85.5k ->
-  94.8k, DSpark 109.9k -> 119.1k). 2080 Ti, 6 requests: DFlash2 281 -> 310 tok/s,
-  DSpark 219 -> 227.
-- Fix, context lookup drafts (ops/lookup.py): _point_mass_kernel filled a draft's
-  row of the draft-logits cache with -inf and then stored 0.0 at the token, a race
-  between the scalar store and the other warps' fills that left rows of -inf.
-  The rejection sampler rejects such a draft and resamples from an empty
-  residual: token 0 ('!'). At temperature 0.6, DSpark, 10 of 64 code answers
-  had a stray '!'; none of 192 after. One store an element now.
+- DFlash2's vocabulary top-k falls back to torch.topk when FlashInfer cannot build its
+  kernel (an old system nvcc first on PATH stopped the boot), with a warning.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
@@ -211,6 +138,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  .../openai/chat_completion/serving.py         |   1 +
  .../serve/middleware/authenticate.py          |  34 +-
  vllm/envs.py                                  |   6 +
+ .../model_executor/layers/logits_processor.py |  22 +-
  vllm/model_executor/models/qwen3_dflash.py    |  12 +
  vllm/model_executor/models/qwen3_dflash2.py   |  25 +-
  vllm/models/inkling/nvidia/ops/sconv.py       |  10 +-
@@ -254,7 +182,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
  .../gpu/spec_decode/speculator_config.py      |  53 +-
- 49 files changed, 4301 insertions(+), 218 deletions(-)
+ 50 files changed, 4321 insertions(+), 220 deletions(-)
  create mode 100644 tests/models/inkling2/test_dflash2.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
@@ -598,6 +526,42 @@ index 83f31dcf20..f70a8fbeb2 100644
      # Timeout in seconds for waiting for engine cores to become ready
      # during startup. Default is 600 seconds (10 minutes).
      "VLLM_ENGINE_READY_TIMEOUT_S": lambda: int(
+diff --git a/vllm/model_executor/layers/logits_processor.py b/vllm/model_executor/layers/logits_processor.py
+index 165160d967..798ffdd38a 100644
+--- a/vllm/model_executor/layers/logits_processor.py
++++ b/vllm/model_executor/layers/logits_processor.py
+@@ -46,11 +46,29 @@ def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | Non
+     return top_k
+ 
+ 
++_flashinfer_topk_failed = False
++
++
+ def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
++    global _flashinfer_topk_failed
+     impl = _flashinfer_topk()
+-    if impl is None or not scores.is_cuda:
++    if impl is None or not scores.is_cuda or _flashinfer_topk_failed:
++        return torch.topk(scores, k, dim=-1)
++    try:
++        return impl(scores, k, sorted=True, deterministic=True)
++    except RuntimeError as e:
++        # HyperInkling: FlashInfer compiles this kernel on first use, with whatever nvcc
++        # it finds. A toolkit that cannot build it (an old system nvcc first on PATH)
++        # stopped the whole server at boot: fall back, and say how to get the kernel.
++        if "build failed" not in str(e):
++            raise
++        _flashinfer_topk_failed = True
++        logger.warning(
++            "FlashInfer could not build its top-k kernel; using torch.topk, at roughly "
++            "half the speed. Set CUDA_HOME to the CUDA toolkit vLLM was built with. %s",
++            str(e)[-400:],
++        )
+         return torch.topk(scores, k, dim=-1)
+-    return impl(scores, k, sorted=True, deterministic=True)
+ 
+ 
+ # --8<-- [start:logits_processor]
 diff --git a/vllm/model_executor/models/qwen3_dflash.py b/vllm/model_executor/models/qwen3_dflash.py
 index ac6e386f28..69a0786822 100644
 --- a/vllm/model_executor/models/qwen3_dflash.py
