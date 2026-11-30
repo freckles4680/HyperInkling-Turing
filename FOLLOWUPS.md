@@ -180,13 +180,23 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
   headless figures for the README; why it holds ~14k tokens less than DSpark at two slots
   when its INT8 weights are only ~0.2 GB larger.
 - **gpu-unlock on Turing** (github.com/Zagitta/gpu-unlock, experimental for RTX 20): this
-  card runs `mma.sync` with fp32 accumulators at 47 TFLOPS and with fp16 ones at 93; the
+  card runs `mma.sync` with fp32 accumulators at half the rate of fp16 ones (47 and 93
+  TFLOPS on 2026-11-29, 61 and 123 the day after: NOTES "Turing: prefill experts"); the
   unlock is reported to lift the first. It would speed up what still accumulates in fp32:
-  the W8 prefill linears on cuBLAS (21% of an 8k prefill), the attention kernels, the W8
-  rows kernel. Not tried: a kernel module on the host, the owner's call.
+  the W8 prefill linears on cuBLAS, the attention kernels, the W8 rows kernel. Not the
+  experts: `moe_int4.cu` is on fp16 accumulators already. Not tried: a kernel module on
+  the host, the owner's call. Estimates from the profiles of 2026-11-28/29 (not
+  measurements), if Turing gets the full doubling: prefill at 8k (306 ms per 1000
+  tokens: cuBLAS linears 72, attention 33) about +14%, at most +21%; at 90k (420 ms:
+  attention 152, cuBLAS 72) about +18%, at most +36%; decode of one request 1-2% (its
+  step is memory bandwidth), of six 3-5%. Same arithmetic, so the output must stay bit for bit: check with the kernel tests
+  and a teacher-forced scoring run before and after. First check after loading it: the
+  raw rate probe (`kernels/probes/mma_rate.cu`: `mma.sync` in registers, both accumulator
+  types) must read the same for fp32 as for fp16; at half of it the unlock did nothing
+  on this card.
 
 - **Turing tensor-core GEMMs** (NOTES "Turing: prefill experts"): the expert kernel is at
-  61 of the card's 93 TFLOPS on full tasks. Left: tasks of 256 rows on 128 columns for the
+  61 TFLOPS on full tasks where the raw rate read 93. Left: tasks of 256 rows on 128 columns for the
   experts with that many rows (halves the dequantization per row); the scale and zero
   point words are rebuilt every 32 k; the W8 prefill linears are on cuBLAS at the fp32
   rate (46 TFLOPS, 21% of an 8k prefill), where an fp16-accumulate kernel of the same

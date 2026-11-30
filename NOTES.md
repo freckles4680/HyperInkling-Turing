@@ -213,8 +213,11 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   at six, so `serve.sh` runs DFlash2 with `ASYNC=0` and keeps `MAX_LEN=131072`. `NBT=1024`
   gives 153k but prefills 13-17% slower (8k: 3,264 -> 2,705 tok/s). Verify lengths 4,7 in
   place of 2,4,7 change neither the speed nor, at two slots, the context.
-  Its prefill is 4-10% slower than with DSpark (8k: 3,264 tok/s against 3,371-3,617; 90k:
-  2,369 against 2,484-2,541): the larger drafter reads the prompt too.
+  Its prefill is DSpark's within the noise of a run: back to back on 2026-11-30 (DSpark,
+  DFlash2, DSpark) 8k 3,650 / 3,422 / 3,594 tok/s and 90k 2,534 / 2,516 / 2,496; another
+  DFlash2 run that hour read 3,630 / 2,485. ("4-10% slower", first written here, set
+  3,264 against 3,371-3,617 from runs hours apart: the card's state moves a prefill figure
+  by that much. Compare back to back, with the clock logged.)
   The wizard (`scripts/wizard.py`) still offers DSpark or none: its memory table has no
   DFlash2 rows.
 
@@ -258,7 +261,12 @@ Measured on the 2080 Ti (2026-11-29), and what the kernel is built on:
 - vLLM's sm75 Marlin already accumulates in fp16 (`use_fp16_accum`): there is no
   fp32 -> fp16 lever to pull. A probe (ones times 1.0625 over k = 2304) returns 2424
   for 2448.
-- `mma.sync` m16n8k8 runs at 93 TFLOPS with fp16 accumulators and 47 with fp32. cuBLAS
+- `mma.sync` m16n8k8 runs at 93 TFLOPS with fp16 accumulators and 47 with fp32: the 2:1
+  is the card's, the level is that day's. The same probe (`kernels/probes/mma_rate.cu`)
+  read 123 and 61 a day later (1830-1860 MHz, 52-66 C, under 210 W, steady for a
+  minute), and the card's state on the 29th was not recorded: read this section's
+  TFLOPS against that day's 93, not as limits of the card. A real prefill holds the
+  card at its 250 W limit: 1590-1690 MHz at 76-77 C. cuBLAS
   fp16 GEMM sits at the fp32 rate (46); Marlin MoE at 44 on full 64-row blocks, 37 on
   real rows (it pads each expert's rows to a block: 23% at a 2048-token step).
 - A warp is bound to one of the SM's four tensor units: one warp gives 22 TFLOPS, four

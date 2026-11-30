@@ -52,17 +52,17 @@ text and six at once: `bench/spec_bench.py`, greedy.
 | | DFlash2 (default) | DSpark (`SPEC=dspark`) |
 |---|---|---|
 | decode step at 8k / 90k context | **24.3 / 25.7 ms** | 23.6 / 27.2 ms |
-| prefill at 8k / 90k context | 3,260 / 2,370 tok/s | **3,370-3,620 / 2,480-2,540 tok/s** (two runs) |
+| prefill at 8k / 90k context | 3,420-3,630 / 2,490-2,520 tok/s | 3,590-3,650 / 2,500-2,530 tok/s (two runs each, back to back) |
 | chat / code / structured / prose / doc, one request | **125 / 155 / 220 / 106 / 156 tok/s** | 87 / 131 / 179 / 84 / 115 tok/s |
 | six requests at once, total | **299 tok/s** | 219 tok/s |
 | longest request, two slots | 128k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
 
 A step costs about the same with either drafter; DFlash2 gets more tokens out of one (2.5
-to 5.4 against 1.5 to 4.5). Its prefill is 4 to 10% slower: the larger drafter reads the
-prompt too. The table below is the first build on this card (2026-11-26,
-DSpark), kept for its headless column, which has not been measured since: the step at 90k
-has gone from 39.7 ms to 25.7 with a desktop running, and 8k prefill from 2,250 tok/s to
-about 3,300.
+to 5.4 against 1.5 to 4.5). Prefill is the same within the noise of a run (a figure moves
+by up to 10% with the state of the card: compare back to back). The table below is the
+first build on this card (2026-11-26, DSpark), kept for its headless column, which has
+not been measured since: the step at 90k has gone from 39.7 ms to 25.7 with a desktop
+running, and 8k prefill from 2,250 tok/s to 3,400-3,650.
 
 | | headless | desktop running on the card |
 |---|---|---|
