@@ -47,27 +47,38 @@ context (see below), so run headless when you can.
 
 ## Results on the 2080 Ti (22 GB, native Linux)
 
-**Current build (2026-11-30), a desktop running on the card**, defaults (KV cache in 8
-bits, greedy). One request:
+**Current build (2026-11-30), a desktop running on the card**, KV cache in 8 bits, greedy.
+Every figure is two runs, the drafters alternating, on the same afternoon. DFlash2 as
+`serve.sh` runs it (async scheduling off), DSpark with async scheduling on. One request:
 `SPECS=dflash2 CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh`; by kind of
-text and six at once: `bench/spec_bench.py`.
+text and six at once: `bench/spec_bench.py <port> 1536`.
 
 | | DFlash2 (default) | DSpark (`SPEC=dspark`) |
 |---|---|---|
-| decode step at 8k / 90k context | **24.3 / 25.7 ms** | 23.6 / 27.2 ms |
-| decode at 8k / 90k context, one request | **114-144 / 115-129 tok/s** (four runs) | about 103 / 108 tok/s (one earlier run) |
-| prefill at 8k / 90k context | 3,420-3,630 / 2,490-2,520 tok/s | 3,590-3,650 / 2,500-2,530 tok/s (two runs each, back to back) |
-| chat / code / structured / prose / doc, one request | **125 / 155 / 220 / 106 / 156 tok/s** | 87 / 131 / 179 / 84 / 115 tok/s |
-| six requests at once, total | **299 tok/s** | 219 tok/s |
-| longest request, two slots | 100k as `serve.sh` sets it (144k fits; async scheduling off) | 137k with async scheduling on |
+| decode step at 8k context | 23.9 / 24.2 ms | 24.5 / 24.8 ms |
+| decode step at 90k context | 27.4 / 25.3 ms | 27.0 / 25.8 ms |
+| decode on one long prompt, 8k context | 128 / 144 tok/s | 150 / 139 tok/s |
+| decode on one long prompt, 90k context | **124 / 134 tok/s** | 117 / 116 tok/s |
+| prefill at 8k context | 3,376 / 3,594 tok/s | 3,517 / 3,410 tok/s |
+| prefill at 90k context | 2,486 / 2,589 tok/s | 2,566 / 2,612 tok/s |
+| chat, one request | **138 / 125 tok/s** | 88 / 84 tok/s |
+| code | **161 / 171 tok/s** | 150 / 143 tok/s |
+| structured output | **205 / 230 tok/s** | 175 / 182 tok/s |
+| prose | **106 / 108 tok/s** | 80 / 82 tok/s |
+| question over a document | **152 / 153 tok/s** | 109 / 108 tok/s |
+| six requests at once, total | **261 / 275 tok/s** | 214 / 244 tok/s |
+| longest request, two slots | 100k as `serve.sh` sets it (116k to 144k fit, with what the desktop holds) | 137k measured once |
 | time to first answer after a cold start (`serve.sh`, kernels cached) | about 1 min | |
 
-A step costs about the same with either drafter; DFlash2 gets more tokens out of one (2.5
-to 5.4 against 1.5 to 4.5). Prefill is the same within the noise of a run (a figure moves
-by up to 10% with the state of the card: compare back to back). Tokens per second depends
-on how many drafts the model accepts, which changes with the text and from run to run, so
-step times are the stable number, and the one to compare between builds. For reference,
-the same model in Unsloth on this card gives about 40 tok/s.
+A step costs the same with either drafter, and so does prefill: the differences are inside
+the spread between two runs of one drafter (up to 8% here; the card's state moves a
+figure by up to 10%, so compare back to back). DFlash2 gets more tokens out of a step on
+most text (2.0 to 6.4 against 1.4 to 4.8), which is the whole difference: 30 to 55% more
+on chat, prose and documents, 10 to 20% on code and structured output, and none on the
+long context-bench prompt at 8k. Tokens per second depends on how many drafts the model
+accepts, which changes with the text and from run to run, so step times are the stable
+number, and the one to compare between builds. For reference, the same model in Unsloth
+on this card gives about 40 tok/s.
 
 Checks on this build with DFlash2 at reasoning effort 0.3: `evals/agentic_bench.sh` (95
 tasks: code, tool calls, multi-turn tool use, repository fixes) passes 94 at temperature 0
@@ -123,8 +134,7 @@ the same as here, so the gap comes from how long one step takes:
   3,400-3,650 at 8k.
 
 At 8k with a desktop running, a step takes ~24 ms here and, from upstream's figures,
-roughly 10-11 ms on the 3090 Ti, so with DSpark about 103 tok/s against 267 (114-144 here
-with DFlash2). Upstream's full tables, as published, are in
+roughly 10-11 ms on the 3090 Ti, so about 130-150 tok/s on the same kind of run against 267. Upstream's full tables, as published, are in
 [`docs/MODEL_CARD.md`](docs/MODEL_CARD.md).
 
 ## What runs where (Turing)

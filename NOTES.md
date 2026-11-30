@@ -207,7 +207,8 @@ Facts, gotchas and the reasons behind the choices, so they are not re-derived.
   DSpark otherwise; `scripts/serve.sh` asks for it. With INT8 draft linears it is faster on
   everything measured (one request 125 / 155 / 220 / 106 / 156 tok/s on chat, code,
   structured, prose, doc against DSpark's 87 / 131 / 179 / 84 / 115; six requests 299
-  against 219; the agentic suite 93-94 of 95) and holds less: at two slots with a desktop
+  against 219, with async scheduling on; remeasured 2026-11-30 with it off as served,
+  two runs each: 261 / 275 against 214 / 244, see the README; the agentic suite 93-94 of 95) and holds less: at two slots with a desktop
   on the card 123k tokens against 137k. Async scheduling off gives 144k (two steps in
   flight each hold caches) at no cost for one request (24.2 ms a step either way) and 2-6%
   at six, so `serve.sh` runs DFlash2 with `ASYNC=0` (and `MAX_LEN=100000`, the owner's margin). `NBT=1024`

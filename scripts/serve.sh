@@ -80,8 +80,8 @@ export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-0}
 # Speculative decoding: a small drafter proposes 7 tokens a step and the model keeps the
 # ones it would have produced, 2.5 to 5 tokens per step in place of one, same output
 # distribution. dflash2 = the DFlash2 drafter (models/Inkling-2-Mini-DFlash2; start.sh says
-# how to download it when it is missing): on this card chat 87 -> 125 tok/s, code 131 ->
-# 155, 6 requests 219 -> 299 against dspark, the checkpoint's own drafter, which holds
+# how to download it when it is missing): on this card chat 86 -> 131 tok/s, code 146 ->
+# 166, 6 requests 229 -> 268 (2026-11-30, means of two runs) against dspark, the checkpoint's own drafter, which holds
 # about 14k tokens more context (see MAX_LEN above). "off" = plain decoding (to compare,
 # or to debug).
 export SPEC=${SPEC:-dflash2}
