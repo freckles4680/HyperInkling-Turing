@@ -85,7 +85,8 @@ what the 2080 Ti needs added in `scripts/clef_server.py`:
 - **Full attention on the memory-efficient SDPA kernel.** K and V are repeated to the 24
   query heads. With `enable_gqa` instead, sm75 has no flash kernel and PyTorch would fall
   back to the math kernel, which builds the whole 16k x 16k matrix (13 GB).
-- **A fit check at boot.** It runs the longest input once (65536 tokens, then shorter until
+- **A fit check at boot.** `clef.sh` sets `CLEF_MAX_LEN=49152` (48k), so the check runs that
+  length, and the boot stops if it does not fit. With `CLEF_MAX_LEN=auto` it runs the longest input once (65536 tokens, then shorter until
   one fits with `CLEF_HEADROOM_GB`, default 1, still free). That length becomes the server's
   limit, so a request can't run out of memory later. A 64k probe takes over 200 s, so what
   each length needs is kept (`.local/clef-fit-<checkpoint>.json`) and later boots only

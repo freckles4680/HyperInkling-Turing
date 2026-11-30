@@ -46,7 +46,9 @@ export CLEF_TABLES=${CLEF_TABLES:-int8}
 # fits (65536, then 49152, 32768, ... 2048) and keep that, so no request can run out of
 # memory later; the log says "FIT: ... up to N tokens", or "DOES NOT FIT" and stops. A
 # number = that length or stop. A 64k input is one long prefill: minutes, not seconds.
-export CLEF_MAX_LEN=${CLEF_MAX_LEN:-auto}
+# 49152 (48k) here: what fits with the headroom when a desktop is on the card (64k left
+# 0.91 GiB), the same on every boot rather than whatever the card had free.
+export CLEF_MAX_LEN=${CLEF_MAX_LEN:-49152}
 # Every layer runs over at most this many tokens at a time (its activations stop growing
 # with the input: ~10 GB at 64k in one pass). Same answer; 0 = the whole input at once.
 export CLEF_CHUNK=${CLEF_CHUNK:-4096}
