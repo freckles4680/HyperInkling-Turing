@@ -91,9 +91,11 @@ class Model:
 
 class Switcher:
     def __init__(self, config, log):
-        defaults = {"start_timeout": 900, "stop_timeout": 60, "idle_unload": 0}
+        defaults = {"start_timeout": 900, "stop_timeout": 60, "idle_unload": 0,
+                    "group_timeout": 10}
         defaults.update(config.get("switch", {}))
         self.stop_timeout = float(defaults["stop_timeout"])
+        self.group_timeout = float(defaults["group_timeout"])
         self.idle_unload = float(defaults["idle_unload"])
         self.models = {}
         self.names = {}
@@ -253,13 +255,19 @@ class Switcher:
                                f"{self.stop_timeout:.0f} s: SIGKILL")
             signal_group(process.pid, signal.SIGKILL)
             process.wait()
-        # The group's other members (the engine core, a helper) can outlive the leader.
-        for _ in range(int(self.stop_timeout * 5)):
-            if not group_alive(process.pid):
+        # The group's other members can outlive the leader (serve.sh is the leader, the
+        # vLLM server its grandchild). They get group_timeout seconds, not stop_timeout:
+        # vLLM kills its engine at once on SIGTERM, then waits without limit for the HTTP
+        # requests still open, which no engine will answer (a switch during Inkling's
+        # warm-up leaves the warm-up's requests there).
+        deadline = time.monotonic() + self.group_timeout
+        while group_alive(process.pid):
+            if time.monotonic() > deadline:
+                self.log("switch", f"{model.name}: processes left {self.group_timeout:.0f} s "
+                                   "after SIGTERM: SIGKILL")
+                signal_group(process.pid, signal.SIGKILL)
                 break
             time.sleep(0.2)
-        else:
-            signal_group(process.pid, signal.SIGKILL)
         wait_gpu_free(self.log)
         self.log("switch", f"{model.name} stopped in {time.monotonic() - started:.0f} s")
 

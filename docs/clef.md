@@ -125,11 +125,13 @@ needs no change and still lists `inkling-2-mini`.
 it waits for the requests in flight to end, then stops the running server (its whole process
 group) and waits for the GPU to be released. Then it starts the requested model, waits for
 `/health`, and forwards the request. Requests that arrive during a switch wait for it.
-For Inkling it also waits for start.sh's background warm-up (`warm-up done` in the log,
-`ready_line` in models.toml): a chat sent during the warm-up shares both decode slots
-with it and runs at about half speed.
+Inkling's start.sh keeps warming up in the background for a minute or two after `/health`
+(`warm-up done` in the log). Requests are not held for it: a chat sent meanwhile shares
+both decode slots with the warm-up and runs at about half speed. `ready_line` in
+models.toml holds requests until a given log line instead.
 
-- A switch costs one boot: Inkling's boot plus its warm-up (about 3.5 min on the card),
+- A switch costs one boot: Inkling's boot (a minute or two; its warm-up goes on behind
+  the first requests),
   or Clef's load (65 s measured, with a cached fit check less).
 - Both models run on 127.0.0.1 without a key. `API_KEY` is checked at the switcher.
 - `scripts/models.toml` lists the models and how to start them. Each model's settings stay

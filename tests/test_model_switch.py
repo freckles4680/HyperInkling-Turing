@@ -161,3 +161,22 @@ def test_waits_for_ready_line_after_health(switch, tmp_path):
     texts = [t for _, t in lines]
     assert texts.index("warm-up done in 1.5 s") < next(
         i for i, t in enumerate(texts) if t.startswith("a ready in"))
+
+
+def test_stop_kills_group_members_that_outlive_the_leader(switch, tmp_path):
+    # serve.sh is the group leader and dies on SIGTERM; a vLLM server stopped during its
+    # warm-up hangs on open requests. What is left gets group_timeout, not stop_timeout.
+    port, switcher, _, lines = switch
+    stuck = tmp_path / "stuck.py"
+    stuck.write_text("import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n" + FAKE)
+    wrapper = tmp_path / "wrap.sh"
+    a_port = switcher.models["a"].port
+    wrapper.write_text(f"#!/bin/bash\n{sys.executable} {stuck} a {a_port} 0.1\n")
+    wrapper.chmod(0o755)
+    switcher.models["a"].command = str(wrapper)
+    switcher.stop_timeout, switcher.group_timeout = 30, 1
+    assert call(port, "POST", "/v1/chat/completions", {"model": "a"})[0] == 200
+    t0 = time.monotonic()
+    assert call(port, "POST", "/v1/systemone", {"model": "b"})[1]["served_by"] == "b"
+    assert time.monotonic() - t0 < 10
+    assert any("SIGKILL" in text for _, text in lines)
