@@ -50,9 +50,10 @@ export CLEF_MAX_LEN=${CLEF_MAX_LEN:-auto}
 # Every layer runs over at most this many tokens at a time (its activations stop growing
 # with the input: ~10 GB at 64k in one pass). Same answer; 0 = the whole input at once.
 export CLEF_CHUNK=${CLEF_CHUNK:-4096}
-# The fit check's result is kept in .local/clef-fit-<checkpoint>.json and reused while the
-# settings are the same and the card has at least as much free memory as when it passed
-# (a 64k probe takes minutes, and every switch to Clef boots it). probe = always measure.
+# What each length needs on top of the loaded model is measured once and kept in
+# .local/clef-fit-<checkpoint>.json (a 64k probe takes over 200 s, and every switch to Clef
+# boots it); later boots compare it with the memory free now and run nothing, while the
+# settings are the same. probe = measure again.
 export CLEF_FIT=${CLEF_FIT:-cached}
 # GPU memory that must stay free at the longest input (a desktop's windows, a browser).
 export CLEF_HEADROOM_GB=${CLEF_HEADROOM_GB:-1.0}

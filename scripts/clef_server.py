@@ -314,6 +314,20 @@ def text_model_of(backbone):
     return getattr(model, "language_model", model)
 
 
+def known_fit(saved, n, free_gb, headroom_gb):
+    """Whether an input of n tokens fits with headroom_gb to spare, from earlier
+    measurements: True, False, or None when it has to be run to know. saved["need"] is
+    the GiB a length took on top of the loaded model; saved["over"] the most free memory
+    at which it ran out."""
+    need = saved.get("need", {}).get(str(n))
+    if need is not None:
+        return free_gb - need >= headroom_gb
+    over = saved.get("over", {}).get(str(n))
+    if over is not None and free_gb <= over + 0.05:
+        return False
+    return None
+
+
 def headroom_hooks(backbone):
     """Largest |value| leaving each decoder layer (fp16 saturates at 65504)."""
     import torch
@@ -412,28 +426,46 @@ class Clef:
             return 16384 if wanted == "auto" else int(wanted)
         lengths = ([65536, 49152, 32768, 24576, 16384, 8192, 4096, 2048] if wanted == "auto"
                    else [int(wanted)])
-        # A long probe takes minutes, and every switch to Clef boots it again: reuse the
-        # last result while nothing it depends on changed and the card has at least as
-        # much free memory as when it passed. CLEF_FIT=probe always measures.
+        # A long probe takes minutes (a 64k one over 200 s), and every switch to Clef boots
+        # it again. What a length needs on top of the loaded model does not change while the
+        # settings are the same, so it is measured once per length and kept; later boots
+        # compare it with the memory free now, without running anything. CLEF_FIT=probe
+        # always measures.
         free_before = torch.cuda.mem_get_info()[0] / 2**30
         key = json.dumps([torch.cuda.get_device_name(), torch.cuda.mem_get_info()[1],
                           str(Path(self.args.model).resolve()), self.args.quant,
                           self.args.tables, self.args.dtype, self.args.chunk,
-                          self.args.delta_heads, headroom_gb, wanted, torch.__version__])
+                          self.args.delta_heads, torch.__version__])
         cache = Path(self.args.fit_cache)
         try:
             saved = json.loads(cache.read_text())
         except (OSError, ValueError):
             saved = {}
-        if (self.args.fit != "probe" and saved.get("key") == key
-                and free_before >= saved.get("free_before", 1e9) - 0.05):
-            log(f"FIT: {self.args.name} takes inputs up to {saved['tokens']:,} tokens on this "
-                f"card (measured {saved['when']}: {saved['note']}; {free_before:.2f} GiB free "
-                f"now, {saved['free_before']:.2f} then; CLEF_FIT=probe measures again)")
-            return saved["tokens"]
+        if saved.get("key") != key or "need" not in saved or self.args.fit == "probe":
+            saved = {"key": key, "need": {}, "over": {}}
+
+        def save():
+            try:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps(saved))
+            except OSError:
+                pass
+
         filler = ("Ticket log line: the payment page timed out for a customer in region "
                   "eu-west, retried, and succeeded on the second attempt. ")
         for n in lengths:
+            known = known_fit(saved, n, free_before, headroom_gb)
+            if known is not None:
+                need = saved["need"].get(str(n))
+                if known:
+                    log(f"FIT: {self.args.name} takes inputs up to {n:,} tokens on this "
+                        f"card: they need {need:.2f} GiB of the {free_before:.2f} free "
+                        f"(measured {saved.get('when', {}).get(str(n), 'earlier')}; "
+                        "CLEF_FIT=probe measures again)")
+                    return n
+                log(f"fit check: {n:,} tokens would leave less than {headroom_gb} GiB free "
+                    f"({free_before:.2f} GiB free now), from an earlier measurement")
+                continue
             probe = {"model": "fit-check", "state": filler * (n // 20 + 10),
                      "questions": {"outage": {"type": "noul", "instructions": "Is it down?"}}}
             torch.cuda.empty_cache()
@@ -446,10 +478,15 @@ class Clef:
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
                 log(f"fit check: {n:,} tokens: out of GPU memory")
+                saved["over"][str(n)] = max(free_before, saved["over"].get(str(n), 0))
+                save()
                 continue
             seconds = time.monotonic() - started
             free = torch.cuda.mem_get_info()[0] / 2**30  # the cache still holds the peak
             peak = torch.cuda.max_memory_reserved() / 2**30
+            saved["need"][str(n)] = free_before - free
+            saved.setdefault("when", {})[str(n)] = time.strftime("%Y-%m-%d %H:%M")
+            save()
             if free < headroom_gb:
                 log(f"fit check: {n:,} tokens fit but leave {free:.2f} GiB free "
                     f"(CLEF_HEADROOM_GB={headroom_gb}): too tight")
@@ -458,13 +495,6 @@ class Clef:
             note = (f"{peak:.2f} GiB used by the server at its peak, {free:.2f} GiB still "
                     f"free; {n:,} tokens in {seconds:.1f} s ({n / seconds:,.0f} tok/s)")
             log(f"FIT: {self.args.name} takes inputs up to {n:,} tokens on this card: {note}")
-            try:
-                cache.parent.mkdir(parents=True, exist_ok=True)
-                cache.write_text(json.dumps({"key": key, "tokens": n, "note": note,
-                                             "free_before": free_before,
-                                             "when": time.strftime("%Y-%m-%d %H:%M")}))
-            except OSError:
-                pass
             return n
         total = torch.cuda.mem_get_info()[1] / 2**30
         raise SystemExit(

@@ -87,7 +87,10 @@ what the 2080 Ti needs added in `scripts/clef_server.py`:
   back to the math kernel, which builds the whole 16k x 16k matrix (13 GB).
 - **A fit check at boot.** It runs the longest input once (65536 tokens, then shorter until
   one fits with `CLEF_HEADROOM_GB`, default 1, still free). That length becomes the server's
-  limit, so a request can't run out of memory later. The log says `FIT: clef takes inputs
+  limit, so a request can't run out of memory later. A 64k probe takes over 200 s, so what
+  each length needs is kept (`.local/clef-fit-<checkpoint>.json`) and later boots only
+  compare it with the memory free at that moment (`CLEF_FIT=probe` measures again). The
+  first boot measured 398 s on the card with a desktop (64k too tight, then 48k). The log says `FIT: clef takes inputs
   up to N tokens on this card`. If even 2048 tokens don't fit, it says `DOES NOT FIT` and
   exits. `setup-clef.sh` refuses before the download when the card is too small: about
   17.8 GiB for the 27B, 8.7 GiB for the 9B.
@@ -132,7 +135,8 @@ models.toml holds requests until a given log line instead.
 
 - A switch costs one boot: Inkling's boot (a minute or two; its warm-up goes on behind
   the first requests),
-  or Clef's load (65 s measured, with a cached fit check less).
+  or Clef's load (about 25 s once the fit check has its measurements: 21 s of loading
+  and a self-test; expected, not yet timed).
 - Both models run on 127.0.0.1 without a key. `API_KEY` is checked at the switcher.
 - `scripts/models.toml` lists the models and how to start them. Each model's settings stay
   in its own script (`serve.sh`, `clef.sh`). `[switch] idle_unload` frees the GPU after some
