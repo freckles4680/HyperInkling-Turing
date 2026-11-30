@@ -1,4 +1,4 @@
-From ad11341119c2723c8edd2e9a0d25988a3158f1be Mon Sep 17 00:00:00 2001
+From 1455245d6922476a99a0932a9a47de74480edcef Mon Sep 17 00:00:00 2001
 From: Pento95 <173375476+Pento95@users.noreply.github.com>
 Date: Sat, 21 Nov 2026 05:39:42 +0100
 Subject: [PATCH] [hyperinkling] Inkling 2 Mini on Ampere (sm86)
@@ -236,7 +236,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/models/inkling2/nvidia/ops/lookup.py     | 288 ++++++++++
  vllm/models/inkling2/nvidia/ops/loop.py       |   5 +-
  .../inkling2/nvidia/ops/moe_int4_sm75.py      | 202 +++++++
- vllm/models/inkling2/nvidia/ops/moe_marlin.py | 321 ++++++++++++
+ vllm/models/inkling2/nvidia/ops/moe_marlin.py | 322 ++++++++++++
  vllm/models/inkling2/nvidia/ops/moe_sm120.py  |   6 +-
  vllm/models/inkling2/nvidia/ops/moe_sm90.py   |  13 +-
  vllm/models/inkling2/nvidia/ops/sconv.py      |  24 +-
@@ -254,7 +254,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
  vllm/v1/spec_decode/dynamic/adaptive_k.py     | 133 +++++
  vllm/v1/structured_output/backend_xgrammar.py |  41 +-
  .../gpu/spec_decode/speculator_config.py      |  53 +-
- 49 files changed, 4300 insertions(+), 218 deletions(-)
+ 49 files changed, 4301 insertions(+), 218 deletions(-)
  create mode 100644 tests/models/inkling2/test_dflash2.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/attention_sm75.py
  create mode 100644 vllm/models/inkling2/nvidia/ops/bgemv.py
@@ -4728,10 +4728,10 @@ index 0000000000..107b14903d
 +    return out
 diff --git a/vllm/models/inkling2/nvidia/ops/moe_marlin.py b/vllm/models/inkling2/nvidia/ops/moe_marlin.py
 new file mode 100644
-index 0000000000..9216d716ad
+index 0000000000..87ed13260e
 --- /dev/null
 +++ b/vllm/models/inkling2/nvidia/ops/moe_marlin.py
-@@ -0,0 +1,321 @@
+@@ -0,0 +1,322 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +"""Inkling2 routed experts on Ampere (SM8x): Marlin MoE GEMMs (bf16
@@ -4993,8 +4993,9 @@ index 0000000000..9216d716ad
 +        gate_up = torch.empty((rows, n13), dtype=x.dtype, device=x.device)
 +        moe_int4_sm75.gemm(
 +            lib, x, gate_up, self.w13, self.s13, self.z13, plan, topk,
-+            lambda alignment, block_m: self._gemm(
-+                x, gate_up, self.w13, self.s13, None, self.z13, alignment,
++            # `out` is bound here: `gate_up` is deleted below, to free it before `down`.
++            lambda alignment, block_m, out=gate_up: self._gemm(
++                x, out, self.w13, self.s13, None, self.z13, alignment,
 +                topk_weights, block_m, topk, tokens, n13, self.hidden_size,
 +            ),
 +        )  # fmt: skip

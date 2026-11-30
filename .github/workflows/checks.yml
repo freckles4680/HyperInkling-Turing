@@ -22,8 +22,8 @@ jobs:
       - uses: astral-sh/ruff-action@v3
         with:
           version: "0.17.6"
-          args: check bench prepare tests scripts
+          args: check bench prepare tests scripts evals
       - name: shell syntax
-        run: for f in start.sh scripts/*.sh bench/*.sh prepare/*.sh sandbox/*.sh; do bash -n "$f"; done
+        run: for f in start.sh scripts/*.sh bench/*.sh prepare/*.sh sandbox/*.sh evals/*.sh; do bash -n "$f"; done
       - name: wizard with every default
         run: yes '' | python3 scripts/wizard.py --print
