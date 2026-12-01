@@ -24,6 +24,21 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
+# This machine's own settings (BIND, API_KEY, ...), one NAME=value a line without quotes,
+# in a file git ignores (.local/). Only for the variables not already set: the command
+# line wins, as with every default below.
+if [ -f .local/serve.env ]; then
+	while IFS='=' read -r key value || [ -n "$key" ]; do
+		case "$key" in
+		'' | '#'*) continue ;;
+		*[!A-Za-z0-9_]* | [0-9]*) # a typo here must not start a server without its key
+			echo ".local/serve.env: '$key' is not a variable name (API_KEY, BIND, ...)" >&2
+			exit 1 ;;
+		esac
+		if [ -z "${!key+set}" ]; then export "$key=$value"; fi
+	done < .local/serve.env
+fi
+
 # --- network ---------------------------------------------------------------------------
 # 0.0.0.0 listens on every interface (the LAN). 127.0.0.1 = this machine only. (Not named
 # HOST: some shells and login setups already set HOST to the machine's name, which would

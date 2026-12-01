@@ -152,6 +152,9 @@ export HYPERINKLING_IMAGE_MAX_CELLS=$(( ((IMAGE_MAX_W + 39) / 40) * ((IMAGE_MAX_
 # folded LM-head projection in INT4; the drafts come from the shared INT8 head.
 export HYPERINKLING_DRAFT_W4=${HYPERINKLING_DRAFT_W4:-1}
 export HYPERINKLING_DSPARK_FOLD=${HYPERINKLING_DSPARK_FOLD:-w4}
+# vLLM reports the machine (GPU, CPU, OS, version, model architecture; no prompts) to
+# stats.vllm.ai at start and every ten minutes unless told not to. Off, as in the image.
+export VLLM_NO_USAGE_STATS=${VLLM_NO_USAGE_STATS:-1} DO_NOT_TRACK=${DO_NOT_TRACK:-1}
 # Log a warning when no engine step completes for this many seconds while requests are
 # live (a wedged engine is otherwise silent); 0 disables.
 export VLLM_ENGINE_STALL_SENTINEL_S=${VLLM_ENGINE_STALL_SENTINEL_S:-60}

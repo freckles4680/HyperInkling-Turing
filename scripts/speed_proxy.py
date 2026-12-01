@@ -28,10 +28,32 @@ The line is added to streamed chat answers only (titles and other background req
 of a front end are not streamed, and answers that call tools are left alone), and it is
 removed from the history a front end sends back, so the model never sees it and the
 prefix cache still hits. Standard library only.
+
+Thinking: the server takes one signal, `reasoning_effort` (none, minimal, low, medium,
+high, xhigh, max at the top of a request; a number in 0-0.99 only inside
+`chat_template_kwargs`), and silently ignores every other spelling. Chat requests that
+name no `reasoning_effort` get one from what the client did send:
+
+    reasoning: {"effort": "high"} / {"enabled": false}     (OpenRouter style: Hermes Agent)
+    thinking: {"type": "disabled"} / false                 (Anthropic / DeepSeek style)
+    think: false / "low"                                   (Ollama style)
+    enable_thinking: false                                 (top level or chat_template_kwargs)
+    reasoning_effort: 0.5                                  (a number at the top level)
+
+Off becomes "none" (this model still reasons a little at 0: it has no switch), on
+without an effort leaves the server's default, and token budgets (`budget_tokens`,
+`max_tokens`) are dropped: the model takes an effort, not a budget. The first time each
+shape of signal arrives, one line on stdout names it and what it became.
+
+Privacy: the only connection this proxy opens is to --upstream, which must be this
+machine or a private address (--remote-upstream to allow another). It writes nothing to
+disk, and its stdout lines carry the thinking fields' own values (words, booleans,
+numbers), never a prompt, an answer or a header.
 """
 
 import argparse
 import http.client
+import ipaddress
 import json
 import re
 import time
@@ -49,6 +71,89 @@ def strip_stats(body):
     for message in body.get("messages") or []:
         if message.get("role") == "assistant" and isinstance(message.get("content"), str):
             message["content"] = STRIP.sub("", message["content"])
+
+
+EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+FOREIGN = ("reasoning", "thinking", "think", "enable_thinking")  # not server fields
+WORDS = ("enabled", "disabled", "adaptive", "auto", "on", "off", "true", "false", "default")
+SHOWN = ("effort", "enabled", "type", "exclude", "budget_tokens", "max_tokens")
+
+
+def _effort(value):
+    """A client's effort as the server takes it: a word, a number in 0-0.99, or None."""
+    if isinstance(value, str):
+        word = value.strip().lower()
+        if word in EFFORTS:
+            return word
+        try:
+            value = float(word)
+        except ValueError:
+            return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value:
+        return None
+    return min(max(float(value), 0.0), 0.99)
+
+
+def _switch(value):
+    """An on/off signal: "none" for off, an effort if it names one, else None."""
+    if value is False:
+        return "none"
+    if isinstance(value, str) and value.strip().lower() in ("disabled", "off", "false"):
+        return "none"
+    return _effort(value)
+
+
+def _foreign_effort(name, value):
+    if isinstance(value, dict):
+        if value.get("enabled") is False or _switch(value.get("type")) == "none":
+            return "none"
+        return _effort(value.get("effort"))
+    return _switch(value) if name != "reasoning" else _effort(value)
+
+
+def _shown(value):
+    """A thinking field for the log: its own flags and numbers, nothing free-form."""
+    if isinstance(value, dict):
+        return {k: _shown(value[k]) for k in SHOWN if k in value and not isinstance(value[k], dict)}
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        word = value.strip().lower()
+        known = word in EFFORTS or word in WORDS or _effort(word) is not None
+        return word if known else "<text>"
+    return f"<{type(value).__name__}>"
+
+
+def thinking_effort(body):
+    """Other clients' thinking signals into the server's `reasoning_effort`, in place.
+    Returns (what the client sent, what the server gets) for the log."""
+    kwargs = body.get("chat_template_kwargs")
+    kwargs = kwargs if isinstance(kwargs, dict) else {}
+    sent = {k: _shown(body[k]) for k in ("reasoning_effort", *FOREIGN) if k in body}
+    sent.update({f"chat_template_kwargs.{k}": _shown(kwargs[k])
+                 for k in ("reasoning_effort", "enable_thinking") if k in kwargs})
+    effort = None
+    if body.get("reasoning_effort") is not None:
+        effort = _effort(body["reasoning_effort"])
+        if effort is None:  # not a value we know: the server answers it
+            return sent, "unchanged"
+        del body["reasoning_effort"]
+    elif kwargs.get("reasoning_effort") is None:
+        for name in FOREIGN:
+            if effort is None and name in body:
+                effort = _foreign_effort(name, body[name])
+        if effort is None and kwargs.get("enable_thinking") is False:
+            effort = "none"
+    for name in FOREIGN:
+        body.pop(name, None)
+    if isinstance(effort, str):
+        body["reasoning_effort"] = effort
+    elif effort is not None:
+        body["chat_template_kwargs"] = {**kwargs, "reasoning_effort": effort}
+    if effort is None:
+        own = kwargs.get("reasoning_effort")
+        return sent, "the server's default" if own is None else f"reasoning_effort {_shown(own)}"
+    return sent, f"reasoning_effort {effort}"
 
 
 def stats_line(usage, started, first, now):
@@ -73,6 +178,7 @@ def stats_line(usage, started, first, now):
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # a response ends when the connection closes
     upstream = None
+    seen = set()  # shapes of thinking signal already logged
 
     def log_message(self, *args):
         pass
@@ -86,12 +192,16 @@ class Proxy(BaseHTTPRequestHandler):
             try:
                 request = json.loads(body)
                 strip_stats(request)
+                note = "thinking: client sent {} -> {}".format(*thinking_effort(request))
+                if note not in self.seen and len(self.seen) < 64:
+                    self.seen.add(note)
+                    print(f"speed proxy: {note}", flush=True)
                 if request.get("stream"):
                     annotate = True
                     options = request.setdefault("stream_options", {})
                     options["include_usage"] = options["continuous_usage_stats"] = True
                 body = json.dumps(request).encode()
-            except (ValueError, AttributeError):
+            except (ValueError, AttributeError, TypeError):
                 annotate = False
         headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
         if body is not None:
@@ -165,13 +275,30 @@ class Proxy(BaseHTTPRequestHandler):
         self._forward("DELETE")
 
 
+def is_local(host):
+    """This machine or a private address: where prompts may go without being asked."""
+    if host in (None, "localhost"):
+        return host is not None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return not address.is_global  # loopback, private, or a VPN's shared range (100.64/10)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--upstream", default="http://127.0.0.1:8080", help="the vLLM server")
     ap.add_argument("--bind", default="0.0.0.0", help="127.0.0.1 = this machine only")
     ap.add_argument("--port", type=int, default=8081)
+    ap.add_argument("--remote-upstream", action="store_true",
+                    help="allow an upstream that is not this machine or a private address")
     args = ap.parse_args()
     Proxy.upstream = urllib.parse.urlsplit(args.upstream)
+    if Proxy.upstream.scheme != "http" or not (
+            args.remote_upstream or is_local(Proxy.upstream.hostname)):
+        ap.error(f"--upstream {args.upstream}: prompts would leave this machine's network "
+                 "(or not over http, the only scheme forwarded); --remote-upstream to allow")
     print(f"speed proxy: {args.bind}:{args.port} -> {args.upstream}", flush=True)
     ThreadingHTTPServer((args.bind, args.port), Proxy).serve_forever()
 

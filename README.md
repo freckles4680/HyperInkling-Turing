@@ -213,6 +213,11 @@ and runs `./start.sh`, the launcher that lists every knob with its measurements.
   (its own default is 0.9, which costs twice the tokens and now and then never stops
   reasoning); a client's own `reasoning_effort` wins.
 
+To keep an address and a key for this machine without editing the scripts, put them in
+`.local/serve.env` (git ignores `.local/`), one `NAME=value` a line without quotes:
+`BIND=192.168.1.50`, `API_KEY=...`. `serve.sh` and `serve-switch.sh` read it at start, and
+the command line still wins.
+
 Open the port in the firewall for the LAN (`sudo firewall-cmd --add-port=8080/tcp --permanent
 && sudo firewall-cmd --reload` on Fedora). Point Open WebUI, Unsloth Studio or any OpenAI
 client at the base URL above.
@@ -221,6 +226,22 @@ client at the base URL above.
 `scripts/speed_proxy.py` on port **8081**. It is the same API, with one line under each
 streamed answer giving the prefill and decode speed of that request. Point the front end at
 `:8081/v1` to see it, or at `:8080/v1` for the plain API, and open 8081 in the firewall too.
+
+**Thinking, from any client.** The server takes one signal, `reasoning_effort` (`none` to
+`xhigh`; a number from 0 to 0.99 only inside `chat_template_kwargs`), and ignores every
+other spelling without saying so. On port 8081 the same proxy translates the others for
+requests that name no `reasoning_effort`: OpenRouter's `reasoning: {"effort": ...}` (what
+Hermes Agent sends), `thinking: {"type": "disabled"}`, Ollama's `think`, `enable_thinking`,
+and a number at the top level. Off becomes `none`, and the model still reasons a little
+then: it has no switch. Token budgets are dropped. The proxy prints each kind of signal
+once, as it arrives, with what it became.
+
+**Where requests go.** Nowhere but this machine: the proxy opens one connection, to the
+server (it refuses an upstream on a public address), writes nothing to disk, and logs the
+thinking fields' own values only, never a prompt or an answer. `start.sh` turns off vLLM's
+usage report (hardware and version to stats.vllm.ai, no prompts). What remains is the
+network itself: the API is plain HTTP, open to the LAN unless `BIND=127.0.0.1`, and to
+anyone on it unless `API_KEY` is set.
 
 **Several models on one address.** `scripts/serve-switch.sh` replaces `serve.sh` with the
 same ports. It loads whichever model a request names, one at a time, because only one fits
