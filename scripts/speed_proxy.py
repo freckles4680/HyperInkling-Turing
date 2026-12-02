@@ -175,6 +175,26 @@ def stats_line(usage, started, first, now):
     return f"{prefill} · {decode}"
 
 
+PRODUCED = ("content", "reasoning_content", "reasoning", "tool_calls")
+
+
+def with_stats(event, choice, note):
+    """The chunk that ends an answer, as the chunks to send in its place: what it still
+    carries of the answer (the server may put the last tokens in the same chunk as the
+    finish reason), then our line, then the end."""
+    bare = {k: v for k, v in event.items() if k != "usage"}
+    index = choice.get("index", 0)
+    delta = choice.get("delta") or {}
+    out = []
+    if len(event.get("choices") or []) == 1 and any(delta.get(k) for k in PRODUCED):
+        out.append({**bare, "choices": [{**choice, "finish_reason": None}]})
+        role = {"role": delta["role"]} if "role" in delta else {}
+        event = {**event, "choices": [{**choice, "delta": role}]}
+    out.append({**bare, "choices": [{"index": index, "delta": {"content": MARK + note},
+                                    "finish_reason": None}]})
+    return [*out, event]
+
+
 class Proxy(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"  # a response ends when the connection closes
     upstream = None
@@ -251,17 +271,16 @@ class Proxy(BaseHTTPRequestHandler):
                         usage["prompt_tokens_details"] = details  # sent once, at the start
                 for choice in event.get("choices") or []:
                     delta = choice.get("delta") or {}
-                    produced = any(delta.get(k) for k in
-                                   ("content", "reasoning_content", "reasoning", "tool_calls"))
+                    produced = any(delta.get(k) for k in PRODUCED)
                     if first is None and produced:
                         first = time.monotonic()
                     if choice.get("finish_reason") in ("stop", "length") and first and usage:
                         note = stats_line(usage, started, first, time.monotonic())
-                        extra = {**event, "choices": [{"index": choice.get("index", 0),
-                                                       "delta": {"content": MARK + note},
-                                                       "finish_reason": None}]}
-                        extra.pop("usage", None)
-                        self.wfile.write(b"data: " + json.dumps(extra).encode() + b"\n\n")
+                        *before, last = with_stats(event, choice, note)
+                        for extra in before:
+                            self.wfile.write(b"data: " + json.dumps(extra).encode() + b"\n\n")
+                        if len(before) > 1:  # the end went out without its tokens
+                            line = b"data: " + json.dumps(last).encode() + b"\n"
             self.wfile.write(line)
             self.wfile.flush()
 

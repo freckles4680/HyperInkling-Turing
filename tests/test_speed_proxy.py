@@ -97,3 +97,28 @@ def test_the_log_holds_no_content():
 ])
 def test_upstream_stays_local(host, local):
     assert speed_proxy.is_local(host) is local
+
+
+def _chunk(delta, finish="stop"):
+    return {"id": "c1", "model": "local", "usage": {"completion_tokens": 9},
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+
+
+@pytest.mark.parametrize("key", ["content", "reasoning_content", "reasoning"])
+def test_the_last_tokens_come_before_the_speed_line(key):
+    event = _chunk({key: " end."})
+    first, line, last = speed_proxy.with_stats(event, event["choices"][0], "decode 9 tok")
+    assert first["choices"][0] == {"index": 0, "delta": {key: " end."}, "finish_reason": None}
+    assert line["choices"][0]["delta"]["content"] == speed_proxy.MARK + "decode 9 tok"
+    assert line["choices"][0]["finish_reason"] is None
+    assert last["choices"][0] == {"index": 0, "delta": {}, "finish_reason": "stop"}
+    assert "usage" in last and "usage" not in first and "usage" not in line
+    text = "".join(e["choices"][0]["delta"].get(key, "") for e in (first, last))
+    assert text == " end."  # sent once
+
+
+def test_an_end_without_tokens_is_sent_as_it_came():
+    event = _chunk({})
+    line, last = speed_proxy.with_stats(event, event["choices"][0], "decode 9 tok")
+    assert line["choices"][0]["delta"]["content"].endswith("decode 9 tok")
+    assert last is event
