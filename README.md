@@ -207,8 +207,9 @@ and runs `./start.sh`, the launcher that lists every knob with its measurements.
 - **`API_KEY`** is empty, so anyone who can reach the port can use it. Set one
   (`openssl rand -hex 16`) on any network you do not fully trust.
 - **`MAX_SEQS=2`** is one chat plus the side requests front ends send (titles, tags), and
-  **`MAX_LEN=100000`** (100k) is the longest request: the boot fails at once if it does not
-  fit (`MAX_LEN=auto` takes whatever does).
+  **`MAX_LEN=auto`** makes the longest request whatever the card holds at boot (144k
+  measured with a desktop on it); a number caps it, and the boot then fails at once if it
+  does not fit.
 - **`REASONING_EFFORT=0.3`** is how long the model reasons when a request does not say
   (its own default is 0.9, which costs twice the tokens and now and then never stops
   reasoning); a client's own `reasoning_effort` wins.
