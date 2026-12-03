@@ -177,7 +177,7 @@ T4. **A 22 GiB memory matrix**: `bench/memory_matrix.sh` on the card replaces th
 
 - **DFlash2 follow-ups** (NOTES "DFlash2"): the default since 2026-11-29. Left: DFlash2
   rows in `docs/memory_matrix.tsv` and a choice in the wizard (it offers DSpark or none);
-  headless figures for the README; why it holds ~14k tokens less than DSpark at two slots
+  why it holds ~14k tokens less than DSpark at two slots
   when its INT8 weights are only ~0.2 GB larger.
 - **gpu-unlock on Turing** (github.com/Zagitta/gpu-unlock, experimental for RTX 20): this
   card runs `mma.sync` with fp32 accumulators at half the rate of fp16 ones (47 and 93

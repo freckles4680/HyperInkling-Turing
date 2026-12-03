@@ -47,7 +47,48 @@ context (see below), so run headless when you can.
 
 ## Results on the 2080 Ti (22 GB, native Linux)
 
-**Current build (2026-11-30), a desktop running on the card**, KV cache in 8 bits, greedy.
+**Current build, headless (2026-12-03)**, KV cache in 8 bits, greedy. Every figure is two
+runs, the drafters alternating, within twenty minutes. DFlash2 as `serve.sh` runs it (async
+scheduling off), DSpark with async scheduling on; the commands are the ones of the next
+table. The long prompts are Python library source here (the document set was not on the
+machine), which accepts more drafts than documents do: compare step times and prefill, not
+their tokens per second. The question over a document was not run for the same reason.
+
+| headless | DFlash2 (default) | DSpark (`SPEC=dspark`) |
+|---|---|---|
+| decode step at 8k context | 21.9 / 21.8 ms | 22.6 / 21.7 ms |
+| decode step at 90k context | 23.7 / 25.0 ms | 25.0 / 24.6 ms |
+| decode on one long prompt, 8k context | 129 / 142 tok/s | 153 / 129 tok/s |
+| decode on one long prompt, 90k context | **138 / 144 tok/s** | 126 / 125 tok/s |
+| prefill at 8k context | 3,771 / 3,731 tok/s | 3,738 / 3,714 tok/s |
+| prefill at 90k context | 2,706 / 2,703 tok/s | 2,712 / 2,699 tok/s |
+| chat, one request | **132 / 129 tok/s** | 92 / 92 tok/s |
+| code | **202 / 207 tok/s** | 172 / 171 tok/s |
+| structured output | **214 / 227 tok/s** | 190 / 192 tok/s |
+| prose | **112 / 113 tok/s** | 86 / 86 tok/s |
+| six requests at once, total | **313 / 321 tok/s** | 265 / 261 tok/s |
+| longest request (`MAX_LEN=auto`), one slot | 164,992 | 160,000 |
+
+Against the desktop table below, a step is about 2 ms shorter (less clearly at 90k, where two runs differ by more),
+prefill 5 to 10% faster, and six requests at once 15 to 20% faster.
+
+What the card holds headless with `MAX_LEN=auto`, DFlash2, one boot per line, each adding
+to the one above (two slots). `serve.sh` runs the second line: the vision tower's weights
+in host RAM, which costs images only (+27 ms per A4 page on the 3090 Ti, not measured
+here).
+
+| setting | longest request |
+|---|---|
+| vision tower on the GPU (`HYPERINKLING_VISION_HOST=0`) | 156,800 |
+| `HYPERINKLING_VISION_HOST=1`, the `serve.sh` default | 196,736 |
+| and `NBT=1024` (prefill 13-17% slower, measured with a desktop) | 227,456 |
+| and `HYPERINKLING_SPEC_ADAPTIVE=4,7` | 228,480 |
+| and `MAX_SEQS=1` | 229,504 |
+
+`GPU_UTIL=0.97` changes none of these: the length is fitted to the memory measured after
+warmup, not to that share. A token costs about 19 KiB there (2.84 GiB for 156,800).
+
+**The build of 2026-11-30, a desktop running on the card**, KV cache in 8 bits, greedy.
 Every figure is two runs, the drafters alternating, on the same afternoon. DFlash2 as
 `serve.sh` runs it (async scheduling off), DSpark with async scheduling on. One request:
 `SPECS=dflash2 CONTEXTS="8192 90000" CONC=1 MAX_SEQS=1 bench/context_bench.sh`; by kind of
@@ -84,8 +125,7 @@ Checks on this build with DFlash2 at reasoning effort 0.3: `evals/agentic_bench.
 tasks: code, tool calls, multi-turn tool use, repository fixes) passes 94 at temperature 0
 and 93 at 0.6; `evals/sampling_check.py` finds no stray token in 64 sampled code answers.
 
-**The first build on this card (2026-11-26, DSpark)**, kept for its headless column, which
-has not been measured since. With a desktop running, the step at 90k has gone from 39.7 ms
+**The first build on this card (2026-11-26, DSpark)**, kept for the record. With a desktop running, the step at 90k has gone from 39.7 ms
 to 25.7 since then, 90k prefill from 1,071 tok/s to about 2,500, and 8k prefill from 2,250
 to 3,400-3,650.
 
@@ -97,8 +137,9 @@ to 3,400-3,650.
 | prefill at 8k context | 2,445 tok/s | 2,250 tok/s |
 | longest request (`MAX_LEN=auto`, one slot) | ~145k tokens | ~120k tokens |
 
-A desktop on the same GPU takes turns with the server. On the first build it cost about
-3 ms a step, 11% of prefill and 25k tokens of context. To stop it,
+A desktop on the same GPU takes turns with the server. On the current build it costs about
+2 ms a step, 5 to 10% of prefill and, at two slots, about 13k tokens of context (144k
+against 156,800). To stop it,
 run `sudo systemctl isolate multi-user.target` (this closes the graphical session;
 `graphical.target` brings it back), or drive the display from another GPU.
 
@@ -149,7 +190,7 @@ roughly 10-11 ms on the 3090 Ti, so about 130-150 tok/s on the same kind of run 
 | KV cache | FP8 E4M3, emulated in software (no FP8 hardware) | CUDA `mma.sync` attention on fp16 tensor cores (`kernels/sm75/`) |
 | loop controllers, sconv taps, router | fp16 | dot-free GEMV / batched GEMV, cuBLAS above 64 rows |
 | drafters (DFlash2, DSpark) | INT8 layers (INT4 on Ampere: Triton's INT4 took ~40 ms a step here); DFlash2's residual stream in fp32 (it passes fp16's range); DSpark's Markov fold INT8; KV FP8 | the W8 tensor-core kernels |
-| vision tower | fp16, on the GPU (or streamed from host RAM) | SDPA per image (FlashAttention 2 needs SM80) |
+| vision tower | fp16; weights in host RAM, copied in per layer (`serve.sh`), or on the GPU | SDPA per image (FlashAttention 2 needs SM80) |
 
 The checkpoint is the same as upstream's
 ([Pentium95/Inkling-2-Mini-W4A16-g128-gptq](https://huggingface.co/Pentium95/Inkling-2-Mini-W4A16-g128-gptq)).

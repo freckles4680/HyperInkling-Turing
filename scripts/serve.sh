@@ -17,8 +17,8 @@
 #   Fedora/RHEL:   sudo firewall-cmd --add-port=8080/tcp --permanent && sudo firewall-cmd --reload
 #   Ubuntu/Debian: sudo ufw allow from 192.168.1.0/24 to any port 8080 proto tcp
 #
-# Speed: a desktop on the same GPU costs about 3 ms of every decode step, 11% of prefill and
-# 25k tokens of context (measured: 36.5 ms a step headless against 39.7 at 90k context). For
+# Speed: a desktop on the same GPU costs about 2 ms of every decode step, 5-10% of prefill and
+# 13k tokens of context (measured 2026-12-03: 21.8 ms a step headless against 24 at 8k). For
 # the fastest server stop the display manager first (this closes the graphical session):
 #   sudo systemctl isolate multi-user.target      # back: sudo systemctl isolate graphical.target
 set -euo pipefail
@@ -61,8 +61,9 @@ export SERVED_NAME=${SERVED_NAME:-inkling-2-mini}
 export MAX_SEQS=${MAX_SEQS:-2}
 # Longest request in tokens (prompt + answer): auto = whatever the card holds at boot, so
 # it shrinks without a word when a desktop or another program takes some of the card. What
-# the card holds at two slots with a desktop on it (2026-11-29; headless is about 25k more):
-#   DFlash2, async scheduling off (the settings here)   144k
+# the card holds at two slots with a desktop on it (2026-11-29):
+#   DFlash2, async scheduling off, vision on the GPU    144k  (headless, 2026-12-03: 156,800;
+#       196,736 with the vision tower in host RAM, as set here; 227,456 with NBT=1024 too)
 #   DFlash2, async scheduling on                        123k
 #   DFlash2, async on, NBT=1024                         153k
 #   DSpark, async on (SPEC=dspark)                      137k
@@ -85,10 +86,12 @@ export GPU_UTIL=${GPU_UTIL:-0.95}
 # back without a full prefill. 0 = off, the safe choice with 32 GB of RAM; "auto" sizes it
 # from free RAM on machines with more.
 export KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-0}
-# Images per request, and whether the vision tower lives in host RAM (1 frees GPU memory
-# for context at the cost of slower image encoding; not measured on this card).
+# Images per request, and whether the vision tower's weights live in host RAM (0.6 GB,
+# copied in layer by layer for each image): 1 gives 40k tokens more context headless
+# (156,800 -> 196,736, 2026-12-03) and costs images only, +27 ms per A4 page on the
+# 3090 Ti (not measured on this card). 0 keeps the tower on the GPU.
 export IMAGES=${IMAGES:-50}
-export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-0}
+export HYPERINKLING_VISION_HOST=${HYPERINKLING_VISION_HOST:-1}
 
 # --- speed -----------------------------------------------------------------------------
 # Speculative decoding: a small drafter proposes 7 tokens a step and the model keeps the
