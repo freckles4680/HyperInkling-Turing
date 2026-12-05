@@ -66,8 +66,8 @@ echo "serve-switch: http://${address:-<this machine>}:$PORT/v1" \
 if [ -n "$SPEED_PORT" ]; then
 	echo "serve-switch: with the speed line: http://${address:-<this machine>}:$SPEED_PORT/v1"
 	python3 scripts/speed_proxy.py --bind "$BIND" --port "$SPEED_PORT" \
-		--upstream "http://$local_address:$PORT" &
-	proxy=$!
+		--upstream "http://$local_address:$PORT" > >(tee -a "$SWITCH_LOG") 2>&1 &
+	proxy=$! # its lines (the thinking signal each client sends) go to the log as well
 	trap 'kill "$proxy" 2> /dev/null || true' EXIT
 fi
 python3 scripts/model_switch.py --config "$CONFIG" --bind "$BIND" --port "$PORT" \
